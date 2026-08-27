@@ -1,0 +1,3747 @@
+From 8ee77e251f6699a3d4ddb673ce9f92b7236258ad Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 24 Aug 2026 22:04:01 +0000
+Subject: [PATCH 1/3] Add pending-request reminders; tighten the
+ uninstall-dialog reaction race
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reminders: a pending approval request (partner invite, unlock, blocklist
+change, etc.) now gets an automatic reminder email if it's sat untouched
+for 24h, repeating every 24h after that until resolved — same [ref:N]
+tag as the original so a reply still matches correctly. Each request now
+also has a manual 'Remind' button in the Request status list to nudge
+immediately instead of waiting. Requests gated on a specific person
+(partner add/remove -> the first partner, partner invite -> the invitee)
+now store that recipient explicitly so reminders go to the right inbox.
+
+Uninstall dialog: the accessibically service was doing a blocklist/state
+JSON file read plus a debug-log disk write on EVERY accessibility event,
+unconditionally, before ever checking whether the event was the
+time-critical uninstall-confirmation dialog. Reordered so that check (and
+the GLOBAL_ACTION_HOME eject) happens first, with a retry if the OS
+reports the action didn't take. This narrows — but per Android's platform
+limits can't fully close — the window where a fast tap on 'Uninstall' can
+land before the app backs the user out.
+---
+ .../mobile/BlockAccessibilityService.kt       | 25 +++++-
+ lib/models/pending_request.dart               | 28 +++++++
+ lib/screens/home_screen.dart                  | 11 +++
+ lib/services/block_engine_service.dart        | 81 +++++++++++++++++++
+ lib/services/local_api_service.dart           | 27 +++++++
+ lib/widgets/request_card.dart                 | 20 +++++
+ 6 files changed, 189 insertions(+), 3 deletions(-)
+
+diff --git a/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt b/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
+index 967dd8c..4c2783c 100644
+--- a/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
++++ b/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
+@@ -49,8 +49,6 @@ class BlockAccessibilityService : AccessibilityService() {
+         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+ 
+         val pkg = event.packageName?.toString() ?: return
+-        val locked = JsonState.lockedAppPackages(this)
+-        DebugLog.log(this, "A11y", "event pkg=$pkg lockedCount=${locked.size} locked=$locked")
+ 
+         // Tamper detection: someone opened the system uninstall-confirmation
+         // dialog (or the app-info page, which is where the Uninstall button
+@@ -59,6 +57,19 @@ class BlockAccessibilityService : AccessibilityService() {
+         // and immediately backing out — same trade-off as blocking a locked
+         // app. It won't catch every path (a determined user could disable
+         // Accessibility first) but that itself fires its own alert below.
++        //
++        // Checked FIRST — before the JsonState/DebugLog disk I/O further down,
++        // which used to run unconditionally on every single event before this
++        // branch even got a chance to look. That ordering was real, avoidable
++        // latency sitting in front of the single most time-sensitive reaction
++        // in the app: a fast/prepared tap on "Uninstall" can land in the gap
++        // between the dialog appearing and performGlobalAction(HOME) actually
++        // taking effect. This can't be made airtight — Android gives no way
++        // for a normal (non-Device-Owner) app to actually BLOCK the system
++        // uninstall dialog, only to react to it (see TamperAlertMailer's doc
++        // comment) — but reacting before touching disk, and retrying the
++        // eject once if the OS reports it didn't take, meaningfully narrows
++        // the window instead of padding it with avoidable work.
+         if (pkg in installerPackages) {
+             val text = event.text?.joinToString(" ") ?: ""
+             val cls = event.className?.toString() ?: ""
+@@ -68,8 +79,13 @@ class BlockAccessibilityService : AccessibilityService() {
+             if (mentionsUs && (cls.contains("Uninstall", ignoreCase = true) ||
+                     text.contains("uninstall", ignoreCase = true))
+             ) {
++                val kicked = performGlobalAction(GLOBAL_ACTION_HOME)
++                if (!kicked) performGlobalAction(GLOBAL_ACTION_HOME)
+                 TamperAlertMailer.sendAlert(this, "uninstall_attempt")
+-                performGlobalAction(GLOBAL_ACTION_HOME)
++                DebugLog.log(
++                    this, "A11y",
++                    "uninstall dialog detected pkg=$pkg cls=$cls — kicked home (ok=$kicked)"
++                )
+                 return
+             }
+         }
+@@ -77,6 +93,9 @@ class BlockAccessibilityService : AccessibilityService() {
+         // Ignore our own UI and the system launcher/home.
+         if (pkg == packageName) return
+ 
++        val locked = JsonState.lockedAppPackages(this)
++        DebugLog.log(this, "A11y", "event pkg=$pkg lockedCount=${locked.size} locked=$locked")
++
+         if (!locked.contains(pkg.lowercase())) {
+             // User navigated away from a blocked app — reset the debounce.
+             if (pkg != lastBlockedPackage) lastBlockedPackage = null
+diff --git a/lib/models/pending_request.dart b/lib/models/pending_request.dart
+index 3c77b78..9d092a2 100644
+--- a/lib/models/pending_request.dart
++++ b/lib/models/pending_request.dart
+@@ -81,9 +81,24 @@ class PendingRequest {
+   /// (In-Reply-To) reply back to this request.
+   final String? messageId;
+ 
++  /// Who the approval email actually went to. Null means "whatever
++  /// AppConfig.approverEmails is at reminder time" (the common case — unlock
++  /// and blocklist/site-remove requests go to every partner); requests that
++  /// are gated on a SPECIFIC person (partner_add/remove -> approverEmails[0],
++  /// partner_invite -> the invitee) store that explicitly so a reminder goes
++  /// to the right inbox even if the partner list changes later.
++  final List<String>? recipients;
++
+   RequestStatus status;
+   DateTime? resolvedAt;
+ 
++  /// When the last reminder email was sent for this request, if any. Used by
++  /// BlockEngineService.sendReminders() to both gate "has it been long
++  /// enough since sentAt to remind at all" and "has it been long enough
++  /// since the last reminder to send another one" (so it nags periodically
++  /// rather than once).
++  DateTime? lastReminderAt;
++
+   PendingRequest({
+     required this.id,
+     required this.type,
+@@ -93,13 +108,16 @@ class PendingRequest {
+     this.target,
+     this.durationMinutes,
+     this.messageId,
++    this.recipients,
+     this.status = RequestStatus.pending,
+     this.resolvedAt,
++    this.lastReminderAt,
+   });
+ 
+   factory PendingRequest.fromJson(Map<String, dynamic> json) {
+     final statusStr = (json['status'] ?? 'pending').toString();
+     final duration = json['duration_minutes'];
++    final rawRecipients = json['recipients'];
+     return PendingRequest(
+       id: (json['id'] as num).toInt(),
+       type: requestTypeFromWire((json['type'] ?? 'unlock').toString()),
+@@ -110,6 +128,9 @@ class PendingRequest {
+       sentAt: DateTime.tryParse((json['sent_at'] ?? '').toString()) ??
+           DateTime.now(),
+       messageId: json['message_id']?.toString(),
++      recipients: (rawRecipients is List)
++          ? rawRecipients.map((e) => e.toString()).toList()
++          : null,
+       status: RequestStatus.values.firstWhere(
+         (s) => s.name == statusStr,
+         orElse: () => RequestStatus.pending,
+@@ -117,6 +138,9 @@ class PendingRequest {
+       resolvedAt: json['resolved_at'] != null
+           ? DateTime.tryParse(json['resolved_at'].toString())
+           : null,
++      lastReminderAt: json['last_reminder_at'] != null
++          ? DateTime.tryParse(json['last_reminder_at'].toString())
++          : null,
+     );
+   }
+ 
+@@ -136,7 +160,11 @@ class PendingRequest {
+           durationMinutes == 'indefinite' ? 'indefinite' : int.tryParse(durationMinutes!) ?? durationMinutes;
+     }
+     if (messageId != null) map['message_id'] = messageId;
++    if (recipients != null) map['recipients'] = recipients;
+     if (resolvedAt != null) map['resolved_at'] = resolvedAt!.toIso8601String();
++    if (lastReminderAt != null) {
++      map['last_reminder_at'] = lastReminderAt!.toIso8601String();
++    }
+     return map;
+   }
+ }
+diff --git a/lib/screens/home_screen.dart b/lib/screens/home_screen.dart
+index b7ee851..1be08fb 100644
+--- a/lib/screens/home_screen.dart
++++ b/lib/screens/home_screen.dart
+@@ -193,6 +193,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+     _refresh();
+   }
+ 
++  Future<void> _sendReminder(int id) async {
++    final res = await _api.sendReminderNow(id);
++    if (res.ok) {
++      _confirm('Reminder sent');
++    } else {
++      _confirm(res.error ?? 'Could not send reminder', error: true);
++    }
++    _refresh();
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final snap = _snapshot;
+@@ -293,6 +303,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+               ...requests.map((r) => RequestCard(
+                     request: r,
+                     onDismiss: () => _cancelRequest(r.id),
++                    onRemind: () => _sendReminder(r.id),
+                   )),
+           ],
+         ),
+diff --git a/lib/services/block_engine_service.dart b/lib/services/block_engine_service.dart
+index 1d276c2..29cc299 100644
+--- a/lib/services/block_engine_service.dart
++++ b/lib/services/block_engine_service.dart
+@@ -74,6 +74,7 @@ class BlockEngineService {
+       final cfg = await _storage.loadConfig();
+       if (!cfg.isValid) return; // nothing to poll until Gmail is set up
+       await applyReplies(cfg);
++      await sendReminders(cfg);
+     } catch (_) {
+       // Swallow — retry on the next tick.
+     } finally {
+@@ -81,6 +82,82 @@ class BlockEngineService {
+     }
+   }
+ 
++  /// How long a request sits untouched before it earns its first reminder,
++  /// and the minimum gap between reminders after that — so a stuck approval
++  /// (like a partner invite nobody's replied to) gets nagged periodically
++  /// instead of silently sitting until someone happens to notice the app.
++  static const Duration reminderAfter = Duration(hours: 24);
++  static const Duration reminderEvery = Duration(hours: 24);
++
++  /// Re-sends the approval email for any pending request that's been
++  /// waiting long enough, so it doesn't rely on the approver spotting the
++  /// original — same [ref:N] tag as the original (sendApprovalEmail embeds
++  /// it deterministically from the request id), so a reply to the reminder
++  /// still matches correctly even without proper email threading.
++  Future<void> sendReminders(AppConfig cfg) async {
++    final requests = await _storage.loadPendingRequests();
++    final state = await _storage.loadState();
++    final now = DateTime.now();
++    var changed = false;
++
++    for (final req in requests) {
++      if (req.status != RequestStatus.pending) continue;
++      if (now.difference(req.sentAt) < reminderAfter) continue;
++      final last = req.lastReminderAt;
++      if (last != null && now.difference(last) < reminderEvery) continue;
++
++      final recipients = req.recipients ?? cfg.approverEmails;
++      if (recipients.isEmpty) continue;
++
++      try {
++        await _email.sendApprovalEmail(
++          cfg,
++          req.id,
++          'Reminder — this is still waiting on your approval: '
++          '${requestTypeLabels[req.type] ?? 'Request'} "${req.detail}" '
++          '(originally sent ${_relativeAge(now.difference(req.sentAt))} ago).',
++          recipients: recipients,
++        );
++        req.lastReminderAt = now;
++        changed = true;
++      } catch (_) {
++        // Try again next cycle.
++      }
++    }
++
++    if (changed) await _storage.saveState(state, requests);
++  }
++
++  /// Sends a reminder for one specific request right now, ignoring the
++  /// reminderAfter/reminderEvery gates — for the manual "Remind" button in
++  /// the app rather than waiting on the automatic 24h cadence.
++  Future<bool> sendReminderNow(AppConfig cfg, int requestId) async {
++    final requests = await _storage.loadPendingRequests();
++    final state = await _storage.loadState();
++    final req = _firstWhereOrNull(requests, (r) => r.id == requestId);
++    if (req == null || req.status != RequestStatus.pending) return false;
++
++    final recipients = req.recipients ?? cfg.approverEmails;
++    if (recipients.isEmpty) return false;
++
++    await _email.sendApprovalEmail(
++      cfg,
++      req.id,
++      'Reminder — this is still waiting on your approval: '
++      '${requestTypeLabels[req.type] ?? 'Request'} "${req.detail}".',
++      recipients: recipients,
++    );
++    req.lastReminderAt = DateTime.now();
++    await _storage.saveState(state, requests);
++    return true;
++  }
++
++  String _relativeAge(Duration d) {
++    if (d.inDays >= 1) return '${d.inDays} day${d.inDays == 1 ? '' : 's'}';
++    if (d.inHours >= 1) return '${d.inHours} hour${d.inHours == 1 ? '' : 's'}';
++    return '${d.inMinutes} minute${d.inMinutes == 1 ? '' : 's'}';
++  }
++
+   /// Ported from blocker.py apply_replies(). Fetches replies, matches each to a
+   /// still-pending request (by message-id OR ref-id), enforces the per-type
+   /// sender-identity authorization, and applies approved changes.
+@@ -207,6 +284,10 @@ class BlockEngineService {
+             detail: email,
+             sentAt: DateTime.now(),
+             messageId: sent.messageId,
++            // The invite goes to the new person specifically — a reminder
++            // must go back to them too, not to cfg.approverEmails (which
++            // doesn't even include them yet).
++            recipients: [email],
+           ));
+           break;
+ 
+diff --git a/lib/services/local_api_service.dart b/lib/services/local_api_service.dart
+index 2202d2d..d58e314 100644
+--- a/lib/services/local_api_service.dart
++++ b/lib/services/local_api_service.dart
+@@ -231,6 +231,7 @@ class LocalApiService {
+         detail: email,
+         sentAt: DateTime.now(),
+         messageId: sent.messageId,
++        recipients: [cfg.approverEmails.first],
+       ));
+       await _storage.saveState(state, requests);
+       return ApiResult(ok: true, immediate: false, requestId: reqId);
+@@ -272,6 +273,7 @@ class LocalApiService {
+         detail: email,
+         sentAt: DateTime.now(),
+         messageId: sent.messageId,
++        recipients: [cfg.approverEmails.first],
+       ));
+       await _storage.saveState(state, requests);
+       return ApiResult(ok: true, requestId: reqId);
+@@ -378,6 +380,7 @@ class LocalApiService {
+         detail: 'adult_content_filter',
+         sentAt: DateTime.now(),
+         messageId: sent.messageId,
++        recipients: [cfg.approverEmails.first],
+       ));
+       await _storage.saveState(state, requests);
+       return ApiResult(ok: true, requestId: reqId);
+@@ -386,6 +389,30 @@ class LocalApiService {
+     }
+   }
+ 
++  /// Manually nudges one pending request's approver right now — the "Remind"
++  /// button in the Request status list. Automatic reminders also go out on
++  /// their own (BlockEngineService.sendReminders, every ~24h a request sits
++  /// unresolved) but this lets the user trigger one immediately instead of
++  /// waiting, e.g. right after confirming with their partner that a request
++  /// email seems to have gone missing.
++  Future<ApiResult> sendReminderNow(int requestId) async {
++    final cfg = await _storage.loadConfig();
++    if (!cfg.isValid) {
++      return ApiResult.error(
++          'Finish setting up the Gmail account in Settings first.');
++    }
++    try {
++      final sent = await _engine.sendReminderNow(cfg, requestId);
++      if (!sent) {
++        return ApiResult.error(
++            "Couldn't find that request, or it's already resolved.");
++      }
++      return const ApiResult(ok: true, immediate: true);
++    } catch (e) {
++      return ApiResult.error("Couldn't send the reminder: $e");
++    }
++  }
++
+   // ---- In-person PIN ----------------------------------------------------
+ 
+   static final RegExp _pinFormat = RegExp(r'^\d{4,8}$');
+diff --git a/lib/widgets/request_card.dart b/lib/widgets/request_card.dart
+index 9a76c75..6ae8eb3 100644
+--- a/lib/widgets/request_card.dart
++++ b/lib/widgets/request_card.dart
+@@ -14,10 +14,15 @@ class RequestCard extends StatelessWidget {
+   final PendingRequest request;
+   final VoidCallback onDismiss;
+ 
++  /// Manually nudge the approver right now — only offered for still-pending
++  /// requests. Null hides the button (e.g. for resolved requests).
++  final VoidCallback? onRemind;
++
+   const RequestCard({
+     super.key,
+     required this.request,
+     required this.onDismiss,
++    this.onRemind,
+   });
+ 
+   @override
+@@ -55,6 +60,21 @@ class RequestCard extends StatelessWidget {
+           ),
+           const SizedBox(width: 10),
+           _badge(),
++          if (pending && onRemind != null) ...[
++            const SizedBox(width: 8),
++            OutlinedButton(
++              style: OutlinedButton.styleFrom(
++                foregroundColor: AppColors.teal,
++                side: const BorderSide(color: AppColors.teal, width: 1.5),
++                padding:
++                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
++                minimumSize: const Size(0, 0),
++                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
++              ),
++              onPressed: onRemind,
++              child: const Text('Remind', style: TextStyle(fontSize: 12.5)),
++            ),
++          ],
+           const SizedBox(width: 8),
+           OutlinedButton(
+             style: OutlinedButton.styleFrom(
+-- 
+2.43.0
+
+
+From 614ab19217be899deeb4d182cf4d7b88719d01ca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 27 Aug 2026 17:50:46 +0000
+Subject: [PATCH 2/3] Actually apply the in-person-PIN-in-unlock-sheet /
+ email-buttons patch
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Commit 9dffcaa claimed to make these changes but only committed the raw
+.patch file itself (blockit-pin-in-unlock-and-email-buttons.patch) into
+the repo — the patch was never actually applied with 'git apply', so
+none of its real code changes (the 'Use in-person PIN instead' option
+in the unlock duration sheet, and the Approve/Deny mailto buttons in
+approval emails) ever took effect. Recovered the original diff from
+that commit's own committed patch file and applied it for real this
+time.
+---
+ lib/screens/home_screen.dart           |  8 ++-
+ lib/services/email_service.dart        | 62 +++++++++++++++++++++--
+ lib/widgets/unlock_duration_sheet.dart | 69 ++++++++++++++++++++++++--
+ 3 files changed, 128 insertions(+), 11 deletions(-)
+
+diff --git a/lib/screens/home_screen.dart b/lib/screens/home_screen.dart
+index 1be08fb..84a8085 100644
+--- a/lib/screens/home_screen.dart
++++ b/lib/screens/home_screen.dart
+@@ -96,9 +96,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+   }
+ 
+   Future<void> _requestUnlock(ItemStatus s) async {
+-    final duration =
+-        await UnlockDurationSheet.show(context, s.item.name);
++    final duration = await UnlockDurationSheet.show(context, s.item.name,
++        hasPin: _hasPin);
+     if (duration == null) return;
++    if (duration == kUsePinSentinel) {
++      await _unlockWithPin(s);
++      return;
++    }
+     final res = await _api.requestUnlock(s.item, duration);
+     if (res.ok) {
+       _confirm('Unlock request #${res.requestId} sent for "${s.item.name}"');
+diff --git a/lib/services/email_service.dart b/lib/services/email_service.dart
+index 4e4b084..28f7bd9 100644
+--- a/lib/services/email_service.dart
++++ b/lib/services/email_service.dart
+@@ -20,6 +20,10 @@
+ ///  * Every reply's From address (lowercased) is returned, because partner_add
+ ///    (only approver_emails[0] may approve) and partner_invite (only the
+ ///    invitee may accept) are authorization-gated on sender identity.
++///  * The HTML part renders Approve/Deny buttons as mailto: links that
++///    pre-fill "APPROVE [ref:N]" / "DENY [ref:N]" — the approver taps a
++///    button, then Send, rather than typing a reply. See sendApprovalEmail()
++///    for why this can't be a true one-tap action without a hosted backend.
+ library;
+ 
+ import 'package:enough_mail/enough_mail.dart';
+@@ -107,10 +111,18 @@ class EmailService {
+   /// just that list (used for partner_add/remove/invite, which only one
+   /// specific person may act on); otherwise sends to every approval partner.
+   ///
+-  /// Note: unlike the Windows app we do NOT render mailto: Approve/Deny buttons
+-  /// (they're unreliable on Android) — the partner replies from any mail client
+-  /// with "APPROVE [ref:N]" / "DENY [ref:N]", or a genuine Reply of just
+-  /// "APPROVE"/"DENY". The [ref:<id>] tag is embedded plainly in the body.
++  /// Includes big Approve/Deny "buttons" in the HTML part, each a mailto:
++  /// link that pre-fills a reply with just "APPROVE [ref:N]" / "DENY [ref:N]"
++  /// — so the partner taps a button, then Send, instead of typing a reply
++  /// from scratch. This can't be a true one-tap action: there's no backend
++  /// server here (everything is on-device SMTP/IMAP, like the Windows app),
++  /// so nothing can receive a button click directly — the partner's mail app
++  /// still has to actually send the pre-filled reply for it to be seen. The
++  /// [ref:<id>] tag is what makes that pre-filled reply matchable even when
++  /// (as is normal for a mailto-composed message) it carries no In-Reply-To
++  /// threading headers — see fetchApprovalReplies()'s two match paths. The
++  /// plain-text part keeps the original type-APPROVE/DENY instructions as a
++  /// fallback for mail clients that don't render HTML.
+   Future<SentApproval> sendApprovalEmail(
+     AppConfig cfg,
+     int reqId,
+@@ -131,11 +143,35 @@ class EmailService {
+         'If your reply does not thread properly, include this tag so BlockIT '
+         'can match it: $refTag';
+ 
++    final approveUri = _replyMailto(cfg.gmailAddress, 'APPROVE $refTag');
++    final denyUri = _replyMailto(cfg.gmailAddress, 'DENY $refTag');
++    final html = '''
++<div style="font-family: -apple-system, Roboto, Arial, sans-serif; font-size: 15px; color: #111827; line-height: 1.5;">
++  <p>${_escapeHtml(description)}</p>
++  <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 20px 0;">
++    <tr>
++      <td style="padding-right: 10px;">
++        <a href="$approveUri" style="display: inline-block; background: #16A34A; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Approve</a>
++      </td>
++      <td>
++        <a href="$denyUri" style="display: inline-block; background: #DC2626; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Deny</a>
++      </td>
++    </tr>
++  </table>
++  <p style="color: #6B7280; font-size: 13px;">
++    Tapping a button opens a reply pre-filled with APPROVE or DENY — you
++    still need to hit Send in your mail app. You can also just reply to this
++    email yourself with the word APPROVE or DENY.
++  </p>
++</div>
++''';
++
+     final message = Message()
+       ..from = Address(cfg.gmailAddress)
+       ..recipients.addAll(to)
+       ..subject = kApprovalSubject
+       ..text = body
++      ..html = html
+       // mailer lets us pin a Message-ID via a custom header so the value we
+       // store matches what the recipient's client threads against.
+       ..headers['Message-ID'] = messageId;
+@@ -144,6 +180,24 @@ class EmailService {
+     return SentApproval(messageId);
+   }
+ 
++  /// A mailto: URI that opens a new message addressed back to [gmailAddress]
++  /// with the approval subject and [prefilledBody] already filled in — the
++  /// "button" behind the Approve/Deny links.
++  Uri _replyMailto(String gmailAddress, String prefilledBody) => Uri(
++        scheme: 'mailto',
++        path: gmailAddress,
++        queryParameters: {
++          'subject': 'Re: $kApprovalSubject',
++          'body': prefilledBody,
++        },
++      );
++
++  String _escapeHtml(String s) => s
++      .replaceAll('&', '&amp;')
++      .replaceAll('<', '&lt;')
++      .replaceAll('>', '&gt;')
++      .replaceAll('"', '&quot;');
++
+   // ---- IMAP poll ------------------------------------------------------------
+ 
+   /// Fetches unread approval replies from any current partner and marks them
+diff --git a/lib/widgets/unlock_duration_sheet.dart b/lib/widgets/unlock_duration_sheet.dart
+index 21799a4..a98a452 100644
+--- a/lib/widgets/unlock_duration_sheet.dart
++++ b/lib/widgets/unlock_duration_sheet.dart
+@@ -2,18 +2,38 @@
+ /// equivalent of the web dashboard's #unlockModal (5 min / 30 min / 1 hour /
+ /// until re-locked). Returns the chosen duration as one of "5" / "30" / "60" /
+ /// "indefinite" (the exact wire values dashboard_server's VALID_DURATIONS
+-/// accepts), or null if cancelled.
++/// accepts), the sentinel [kUsePinSentinel] if the user picked "Use in-person
++/// PIN instead", or null if cancelled.
+ library;
+ 
+ import 'package:flutter/material.dart';
+ 
+ import '../theme/app_theme.dart';
+ 
++/// Returned by [UnlockDurationSheet.show] when the user chose the in-person
++/// PIN path instead of an email request. Not a valid duration value itself —
++/// the caller (HomeScreen._requestUnlock) checks for it before treating the
++/// result as a duration.
++const String kUsePinSentinel = 'use_pin';
++
+ class UnlockDurationSheet extends StatelessWidget {
+   final String itemName;
+-  const UnlockDurationSheet({super.key, required this.itemName});
+ 
+-  static Future<String?> show(BuildContext context, String itemName) {
++  /// Whether an in-person PIN is configured — shows the "Use in-person PIN
++  /// instead" option only when true, since there's nothing to use otherwise.
++  final bool hasPin;
++
++  const UnlockDurationSheet({
++    super.key,
++    required this.itemName,
++    this.hasPin = false,
++  });
++
++  static Future<String?> show(
++    BuildContext context,
++    String itemName, {
++    bool hasPin = false,
++  }) {
+     return showModalBottomSheet<String>(
+       context: context,
+       backgroundColor: AppColors.card,
+@@ -21,7 +41,7 @@ class UnlockDurationSheet extends StatelessWidget {
+         borderRadius:
+             BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
+       ),
+-      builder: (_) => UnlockDurationSheet(itemName: itemName),
++      builder: (_) => UnlockDurationSheet(itemName: itemName, hasPin: hasPin),
+     );
+   }
+ 
+@@ -59,7 +79,46 @@ class UnlockDurationSheet extends StatelessWidget {
+             _option(context, '30 minutes', '30'),
+             _option(context, '1 hour', '60'),
+             _option(context, 'Until I re-lock it', 'indefinite'),
+-            const SizedBox(height: 6),
++            if (hasPin) ...[
++              const SizedBox(height: 6),
++              const Padding(
++                padding: EdgeInsets.symmetric(vertical: 4),
++                child: Row(
++                  children: [
++                    Expanded(child: Divider(color: AppColors.gray200)),
++                    Padding(
++                      padding: EdgeInsets.symmetric(horizontal: 8),
++                      child: Text('or',
++                          style: TextStyle(
++                              fontSize: 12, color: AppColors.gray500)),
++                    ),
++                    Expanded(child: Divider(color: AppColors.gray200)),
++                  ],
++                ),
++              ),
++              const SizedBox(height: 6),
++              SizedBox(
++                width: double.infinity,
++                child: OutlinedButton.icon(
++                  onPressed: () =>
++                      Navigator.of(context).pop(kUsePinSentinel),
++                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
++                  label: const Text('Use in-person PIN instead'),
++                  style: OutlinedButton.styleFrom(
++                    foregroundColor: AppColors.teal,
++                    side: const BorderSide(color: AppColors.teal, width: 1.5),
++                    padding: const EdgeInsets.symmetric(vertical: 12),
++                  ),
++                ),
++              ),
++              const SizedBox(height: 6),
++              const Text(
++                'Skips the email request and unlocks immediately — but '
++                'always sends your approval partner a tamper alert.',
++                style: TextStyle(fontSize: 11.5, color: AppColors.gray500),
++              ),
++            ],
++            const SizedBox(height: 10),
+             SizedBox(
+               width: double.infinity,
+               child: OutlinedButton(
+-- 
+2.43.0
+
+
+From 0d2e5eb8771100e7747cd20f8ec5e26e322132a1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 27 Aug 2026 17:50:53 +0000
+Subject: [PATCH 3/3] Remove stray .patch files that got committed into the
+ repo by accident
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+These were meant to be applied with 'git apply' in Termux, not committed
+as-is — one of them (blockit-pin-in-unlock-and-email-buttons.patch)
+never actually got applied because of exactly this mix-up, which is how
+a whole feature silently never shipped. Removing all of them now that
+their changes are confirmed to be in the actual source files.
+---
+ blockit-app-picker-multiselect.patch          | 214 -----
+ blockit-content-filter.patch                  | 386 --------
+ blockit-full-fix.patch                        | 681 ---------------
+ blockit-gradle-8.14.patch                     |  28 -
+ blockit-inperson-pin.patch                    | 824 ------------------
+ blockit-keystore-fix.patch                    | 155 ----
+ blockit-kotlin-2.2.20.patch                   |  35 -
+ blockit-pin-in-unlock-and-email-buttons.patch | 251 ------
+ blockit-real-bug-fix.patch                    |  60 --
+ tamper-mailer-fix.patch                       | 353 --------
+ 10 files changed, 2987 deletions(-)
+ delete mode 100644 blockit-app-picker-multiselect.patch
+ delete mode 100644 blockit-content-filter.patch
+ delete mode 100644 blockit-full-fix.patch
+ delete mode 100644 blockit-gradle-8.14.patch
+ delete mode 100644 blockit-inperson-pin.patch
+ delete mode 100644 blockit-keystore-fix.patch
+ delete mode 100644 blockit-kotlin-2.2.20.patch
+ delete mode 100644 blockit-pin-in-unlock-and-email-buttons.patch
+ delete mode 100644 blockit-real-bug-fix.patch
+ delete mode 100644 tamper-mailer-fix.patch
+
+diff --git a/blockit-app-picker-multiselect.patch b/blockit-app-picker-multiselect.patch
+deleted file mode 100644
+index 238ba28..0000000
+--- a/blockit-app-picker-multiselect.patch
++++ /dev/null
+@@ -1,214 +0,0 @@
+-From 8c1e53f91209dcf140899b33a55c97836078bf48 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Tue, 11 Aug 2026 18:08:34 +0000
+-Subject: [PATCH] Support multi-select and already-blocked indication in app
+- picker
+-
+-The app picker now shows a 'Blocked' badge on apps already on the
+-blocklist (and disables re-selecting them), and lets you check off
+-multiple apps before tapping Add, instead of adding one app per visit.
+----
+- lib/screens/app_picker_screen.dart | 95 +++++++++++++++++++++++++++---
+- lib/screens/home_screen.dart       | 36 +++++++----
+- 2 files changed, 112 insertions(+), 19 deletions(-)
+-
+-diff --git a/lib/screens/app_picker_screen.dart b/lib/screens/app_picker_screen.dart
+-index 8d7609c..b1e8bc5 100644
+---- a/lib/screens/app_picker_screen.dart
+-+++ b/lib/screens/app_picker_screen.dart
+-@@ -1,7 +1,11 @@
+- /// AppPickerScreen — lists installed launchable apps (via the native
+--/// PackageManager query on the MethodChannel) so the user can pick one to block.
+--/// Returns the chosen InstalledApp to HomeScreen. Adding tightens restrictions,
+--/// so the actual add happens immediately with no approval.
+-+/// PackageManager query on the MethodChannel) so the user can pick one or
+-+/// more to block. Already-blocked apps are shown with a "Blocked" badge
+-+/// (and can't be re-selected). Tapping a row toggles its checkbox; nothing
+-+/// is added until "Add" is pressed, so multiple apps can be queued up in one
+-+/// visit instead of re-opening this screen per app. Returns the list of
+-+/// chosen InstalledApps to HomeScreen. Adding tightens restrictions, so the
+-+/// actual add happens immediately with no approval.
+- library;
+- 
+- import 'package:flutter/material.dart';
+-@@ -10,7 +14,11 @@ import '../services/native_bridge.dart';
+- import '../theme/app_theme.dart';
+- 
+- class AppPickerScreen extends StatefulWidget {
+--  const AppPickerScreen({super.key});
+-+  /// Package names already on the blocklist, so this screen can show them as
+-+  /// already-selected instead of letting the user pick them again.
+-+  final Set<String> blockedPackages;
+-+
+-+  const AppPickerScreen({super.key, this.blockedPackages = const {}});
+- 
+-   @override
+-   State<AppPickerScreen> createState() => _AppPickerScreenState();
+-@@ -19,6 +27,7 @@ class AppPickerScreen extends StatefulWidget {
+- class _AppPickerScreenState extends State<AppPickerScreen> {
+-   List<InstalledApp>? _apps;
+-   String _query = '';
+-+  final Set<String> _selected = {};
+- 
+-   @override
+-   void initState() {
+-@@ -31,6 +40,24 @@ class _AppPickerScreenState extends State<AppPickerScreen> {
+-     if (mounted) setState(() => _apps = apps);
+-   }
+- 
+-+  void _toggle(InstalledApp app) {
+-+    if (widget.blockedPackages.contains(app.packageName)) return;
+-+    setState(() {
+-+      if (_selected.contains(app.packageName)) {
+-+        _selected.remove(app.packageName);
+-+      } else {
+-+        _selected.add(app.packageName);
+-+      }
+-+    });
+-+  }
+-+
+-+  void _submit() {
+-+    final apps = _apps ?? const <InstalledApp>[];
+-+    final chosen =
+-+        apps.where((a) => _selected.contains(a.packageName)).toList();
+-+    Navigator.of(context).pop(chosen);
+-+  }
+-+
+-   @override
+-   Widget build(BuildContext context) {
+-     final apps = _apps;
+-@@ -43,7 +70,20 @@ class _AppPickerScreenState extends State<AppPickerScreen> {
+-             .toList();
+- 
+-     return Scaffold(
+--      appBar: AppBar(title: const Text('Pick an app to block')),
+-+      appBar: AppBar(
+-+        title: Text(_selected.isEmpty
+-+            ? 'Pick apps to block'
+-+            : '${_selected.length} selected'),
+-+        actions: [
+-+          if (_selected.isNotEmpty)
+-+            TextButton(
+-+              onPressed: _submit,
+-+              child: Text('Add (${_selected.length})',
+-+                  style: const TextStyle(
+-+                      color: AppColors.teal, fontWeight: FontWeight.w700)),
+-+            ),
+-+        ],
+-+      ),
+-       body: Column(
+-         children: [
+-           Padding(
+-@@ -67,14 +107,27 @@ class _AppPickerScreenState extends State<AppPickerScreen> {
+-                     const Divider(height: 1, color: AppColors.gray200),
+-                 itemBuilder: (_, i) {
+-                   final app = filtered[i];
+-+                  final alreadyBlocked =
+-+                      widget.blockedPackages.contains(app.packageName);
+-+                  final isSelected = _selected.contains(app.packageName);
+-                   return ListTile(
+-                     title: Text(app.label,
+-                         style: const TextStyle(fontWeight: FontWeight.w600)),
+-                     subtitle: Text(app.packageName,
+-                         style: const TextStyle(
+-                             fontSize: 12, color: AppColors.gray500)),
+--                    trailing: const Icon(Icons.add, color: AppColors.teal),
+--                    onTap: () => Navigator.of(context).pop(app),
+-+                    tileColor: isSelected
+-+                        ? AppColors.teal.withOpacity(0.08)
+-+                        : null,
+-+                    enabled: !alreadyBlocked,
+-+                    trailing: alreadyBlocked
+-+                        ? const _BlockedBadge()
+-+                        : Checkbox(
+-+                            value: isSelected,
+-+                            activeColor: AppColors.teal,
+-+                            onChanged: (_) => _toggle(app),
+-+                          ),
+-+                    onTap: alreadyBlocked ? null : () => _toggle(app),
+-                   );
+-                 },
+-               ),
+-@@ -84,3 +137,31 @@ class _AppPickerScreenState extends State<AppPickerScreen> {
+-     );
+-   }
+- }
+-+
+-+class _BlockedBadge extends StatelessWidget {
+-+  const _BlockedBadge();
+-+
+-+  @override
+-+  Widget build(BuildContext context) {
+-+    return Container(
+-+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+-+      decoration: BoxDecoration(
+-+        color: const Color(0xFFF9FAFB),
+-+        border: Border.all(color: AppColors.gray200),
+-+        borderRadius: BorderRadius.circular(AppRadius.sm),
+-+      ),
+-+      child: const Row(
+-+        mainAxisSize: MainAxisSize.min,
+-+        children: [
+-+          Icon(Icons.check_circle, size: 14, color: AppColors.gray500),
+-+          SizedBox(width: 4),
+-+          Text('Blocked',
+-+              style: TextStyle(
+-+                  fontSize: 11,
+-+                  fontWeight: FontWeight.w700,
+-+                  color: AppColors.gray500)),
+-+        ],
+-+      ),
+-+    );
+-+  }
+-+}
+-diff --git a/lib/screens/home_screen.dart b/lib/screens/home_screen.dart
+-index cc10419..2cdf595 100644
+---- a/lib/screens/home_screen.dart
+-+++ b/lib/screens/home_screen.dart
+-@@ -117,19 +117,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+-   }
+- 
+-   Future<void> _addApp() async {
+--    final picked = await Navigator.of(context).push<InstalledApp>(
+--      MaterialPageRoute(builder: (_) => const AppPickerScreen()),
+--    );
+--    if (picked == null) return;
+--    final item = BlockedItem(
+--      kind: ItemKind.app,
+--      target: picked.packageName,
+--      name: picked.label,
+-+    final blockedPackages = (_snapshot?.items ?? const <ItemStatus>[])
+-+        .where((s) => s.item.kind == ItemKind.app)
+-+        .map((s) => s.item.target)
+-+        .toSet();
+-+    final picked = await Navigator.of(context).push<List<InstalledApp>>(
+-+      MaterialPageRoute(
+-+        builder: (_) => AppPickerScreen(blockedPackages: blockedPackages),
+-+      ),
+-     );
+--    final res = await _api.requestChange(isAdd: true, item: item);
+--    _confirm(res.added
+--        ? 'Added "${picked.label}"'
+--        : '"${picked.label}" is already blocked');
+-+    if (picked == null || picked.isEmpty) return;
+-+    var addedCount = 0;
+-+    for (final app in picked) {
+-+      final item = BlockedItem(
+-+        kind: ItemKind.app,
+-+        target: app.packageName,
+-+        name: app.label,
+-+      );
+-+      final res = await _api.requestChange(isAdd: true, item: item);
+-+      if (res.added) addedCount++;
+-+    }
+-+    _confirm(picked.length == 1
+-+        ? (addedCount > 0
+-+            ? 'Added "${picked.first.label}"'
+-+            : '"${picked.first.label}" is already blocked')
+-+        : 'Added $addedCount app${addedCount == 1 ? '' : 's'}');
+-     _refresh();
+-   }
+- 
+--- 
+-2.43.0
+-
+diff --git a/blockit-content-filter.patch b/blockit-content-filter.patch
+deleted file mode 100644
+index 02a0f75..0000000
+--- a/blockit-content-filter.patch
++++ /dev/null
+@@ -1,386 +0,0 @@
+-From aec5f5ab95cf0fb3d15dd561b9fff9f1a10461a9 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Tue, 11 Aug 2026 17:02:38 +0000
+-Subject: [PATCH] Add strict adult-content DNS filter setting
+-
+-Adds an opt-in Settings toggle that routes allowed DNS queries through
+-CleanBrowsing's Family Filter resolver instead of 8.8.8.8, blocking
+-porn/adult sites automatically without a manual domain list. Turning it
+-on applies immediately (tightening); turning it off goes through the
+-same first-partner-approval flow as removing a blocked site.
+----
+- .../com/blockit/mobile/BlockVpnService.kt     | 30 ++++++++--
+- .../kotlin/com/blockit/mobile/JsonState.kt    |  8 +++
+- lib/models/app_config.dart                    | 16 +++++
+- lib/models/pending_request.dart               |  8 +++
+- lib/screens/settings_screen.dart              | 55 ++++++++++++++++++
+- lib/services/block_engine_service.dart        |  5 ++
+- lib/services/local_api_service.dart           | 58 +++++++++++++++++++
+- 7 files changed, 176 insertions(+), 4 deletions(-)
+-
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt b/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-index 4569e8c..a1c19bb 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-@@ -22,9 +22,12 @@ import java.nio.ByteBuffer
+-  * Windows app redirects blocked domains to 127.0.0.1 in the hosts file, here we
+-  * run a tiny VpnService that intercepts DNS queries and answers NXDOMAIN for any
+-  * currently-LOCKED domain (and its subdomains / www. variant), while forwarding
+-- * every other query to a real upstream resolver (8.8.8.8). No traffic is
+-- * proxied through any remote server — this is purely on-device DNS interception,
+-- * the same pattern used by DNS66 / Blokada.
+-+ * every other query to an upstream resolver — normally 8.8.8.8, or the
+-+ * CleanBrowsing Family Filter resolver when the "strict" adult-content filter
+-+ * is turned on in Settings, which blocks porn/adult sites at the DNS level
+-+ * without needing a manual domain list. No traffic is proxied through any
+-+ * remote server — this is purely on-device DNS interception, the same pattern
+-+ * used by DNS66 / Blokada.
+-  *
+-  * The locked-domain set is read straight from blocklist.json / state.json via
+-  * JsonState each cycle, so unlocking a site (which mutates state.json) stops it
+-@@ -45,10 +48,26 @@ class BlockVpnService : VpnService() {
+-     // packets reach us; all other traffic uses the normal network untouched.
+-     private val tunAddress = "10.111.222.1"
+-     private val dnsSentinel = "10.111.222.2"
+--    private val upstreamDns = "8.8.8.8"
+-+
+-+    // Normal upstream resolver vs. a content-filtering resolver (CleanBrowsing
+-+    // Family Filter — blocks porn/adult sites and enforces safe search at the
+-+    // DNS level, no manual domain list needed). Which one we forward allowed
+-+    // queries to is controlled by config.json's "strict" adult-content-filter
+-+    // toggle, re-read on the same cadence as lockedDomains.
+-+    private val normalUpstreamDns = "8.8.8.8"
+-+    private val filteredUpstreamDns = "185.228.168.168"
+-+    @Volatile private var upstreamDns = normalUpstreamDns
+- 
+-     @Volatile private var lockedDomains: Set<String> = emptySet()
+- 
+-+    private fun refreshUpstreamDns() {
+-+        upstreamDns = if (JsonState.adultContentFilterEnabled(this)) {
+-+            filteredUpstreamDns
+-+        } else {
+-+            normalUpstreamDns
+-+        }
+-+    }
+-+
+-     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-         when (intent?.action) {
+-             ACTION_STOP -> {
+-@@ -57,6 +76,7 @@ class BlockVpnService : VpnService() {
+-             }
+-             ACTION_REFRESH -> {
+-                 lockedDomains = JsonState.lockedDomains(this)
+-+                refreshUpstreamDns()
+-                 return START_STICKY
+-             }
+-         }
+-@@ -67,6 +87,7 @@ class BlockVpnService : VpnService() {
+-     private fun startVpn() {
+-         startAsForeground()
+-         lockedDomains = JsonState.lockedDomains(this)
+-+        refreshUpstreamDns()
+- 
+-         val builder = Builder()
+-             .setSession("BlockIT DNS filter")
+-@@ -116,6 +137,7 @@ class BlockVpnService : VpnService() {
+-                 val now = System.currentTimeMillis()
+-                 if (now - lastDomainRefresh > 3000) {
+-                     lockedDomains = JsonState.lockedDomains(this)
+-+                    refreshUpstreamDns()
+-                     lastDomainRefresh = now
+-                 }
+- 
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt b/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-index 6de7753..ad3473b 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-@@ -62,6 +62,14 @@ object JsonState {
+-         }
+-     }
+- 
+-+    /**
+-+     * True if the "strict" adult-content DNS filter is turned on in
+-+     * config.json. Read fresh each time (like everything else here) so
+-+     * BlockVpnService picks up an enable/disable within one refresh cycle.
+-+     */
+-+    fun adultContentFilterEnabled(context: Context): Boolean =
+-+        readConfigJson(context)?.optBoolean("adult_content_filter_enabled", false) ?: false
+-+
+-     /** item_key(kind, target) == "kind:target.trim().lowercase()". */
+-     fun itemKey(kind: String, target: String): String =
+-         "$kind:${target.trim().lowercase()}"
+-diff --git a/lib/models/app_config.dart b/lib/models/app_config.dart
+-index e36c6a1..f2c293e 100644
+---- a/lib/models/app_config.dart
+-+++ b/lib/models/app_config.dart
+-@@ -27,6 +27,15 @@ class AppConfig {
+-   /// convenience so the approver gets a text, not just an email.
+-   List<String> tamperAlertSmsGateways;
+- 
+-+  /// "Strict" adult-content filter — when true, the on-device DNS filter
+-+  /// (BlockVpnService.kt) forwards allowed queries to a content-filtering
+-+  /// resolver (CleanBrowsing Family Filter) instead of a plain resolver,
+-+  /// automatically blocking porn/adult sites without maintaining a manual
+-+  /// domain list. Follows the same "tighten = immediate, loosen = needs
+-+  /// partner approval" rule as the rest of the app: turning it ON applies
+-+  /// right away, turning it OFF goes through the approval-request flow.
+-+  bool adultContentFilterEnabled;
+-+
+-   /// Fixed at 10s, mirroring CONFIG_DEFAULTS["check_interval_seconds"] — the
+-   /// engine re-checks locks and polls IMAP on this cadence. Not user-editable.
+-   final int checkIntervalSeconds;
+-@@ -45,6 +54,7 @@ class AppConfig {
+-     this.gmailAppPassword = '',
+-     List<String>? approverEmails,
+-     List<String>? tamperAlertSmsGateways,
+-+    this.adultContentFilterEnabled = false,
+-     this.checkIntervalSeconds = 10,
+-     this.unlockDurationDefault = 30,
+-     this.cooldownBetweenUnlockRequestsMinutes = 10,
+-@@ -75,6 +85,8 @@ class AppConfig {
+-       gmailAppPassword: (json['gmail_app_password'] ?? '').toString(),
+-       approverEmails: approvers,
+-       tamperAlertSmsGateways: smsGateways,
+-+      adultContentFilterEnabled:
+-+          (json['adult_content_filter_enabled'] as bool?) ?? false,
+-       // check_interval_seconds and cooldown are FORCED to their defaults on
+-       // every load in the Windows app (see _FORCED_KEYS) — do the same here so
+-       // a stale saved value can't override them.
+-@@ -89,6 +101,7 @@ class AppConfig {
+-         'gmail_app_password': gmailAppPassword,
+-         'approver_emails': approverEmails,
+-         'tamper_alert_sms_gateways': tamperAlertSmsGateways,
+-+        'adult_content_filter_enabled': adultContentFilterEnabled,
+-         'unlock_duration_minutes': unlockDurationDefault,
+-         'check_interval_seconds': checkIntervalSeconds,
+-         'cooldown_between_unlock_requests_minutes':
+-@@ -113,6 +126,7 @@ class AppConfig {
+-     String? gmailAppPassword,
+-     List<String>? approverEmails,
+-     List<String>? tamperAlertSmsGateways,
+-+    bool? adultContentFilterEnabled,
+-   }) =>
+-       AppConfig(
+-         gmailAddress: gmailAddress ?? this.gmailAddress,
+-@@ -120,6 +134,8 @@ class AppConfig {
+-         approverEmails: approverEmails ?? List<String>.from(this.approverEmails),
+-         tamperAlertSmsGateways: tamperAlertSmsGateways ??
+-             List<String>.from(this.tamperAlertSmsGateways),
+-+        adultContentFilterEnabled:
+-+            adultContentFilterEnabled ?? this.adultContentFilterEnabled,
+-         checkIntervalSeconds: checkIntervalSeconds,
+-         unlockDurationDefault: unlockDurationDefault,
+-         cooldownBetweenUnlockRequestsMinutes:
+-diff --git a/lib/models/pending_request.dart b/lib/models/pending_request.dart
+-index 03c7d86..3c77b78 100644
+---- a/lib/models/pending_request.dart
+-+++ b/lib/models/pending_request.dart
+-@@ -20,6 +20,12 @@ enum RequestType {
+-   partnerAdd,
+-   partnerInvite,
+-   partnerRemove,
+-+
+-+  /// Turning OFF the strict adult-content filter — a loosening change, so it
+-+  /// goes through the same first-partner-approval flow as partnerRemove.
+-+  /// (Turning it ON is a tightening change and applies immediately, with no
+-+  /// request created.)
+-+  contentFilterDisable,
+- }
+- 
+- const Map<RequestType, String> _typeWire = {
+-@@ -31,6 +37,7 @@ const Map<RequestType, String> _typeWire = {
+-   RequestType.partnerAdd: 'partner_add',
+-   RequestType.partnerInvite: 'partner_invite',
+-   RequestType.partnerRemove: 'partner_remove',
+-+  RequestType.contentFilterDisable: 'content_filter_disable',
+- };
+- 
+- RequestType requestTypeFromWire(String s) => _typeWire.entries
+-@@ -48,6 +55,7 @@ const Map<RequestType, String> requestTypeLabels = {
+-   RequestType.partnerAdd: 'Add partner',
+-   RequestType.partnerInvite: 'Partner invite',
+-   RequestType.partnerRemove: 'Remove partner',
+-+  RequestType.contentFilterDisable: 'Disable strict content filter',
+- };
+- 
+- enum RequestStatus { pending, approved, denied }
+-diff --git a/lib/screens/settings_screen.dart b/lib/screens/settings_screen.dart
+-index ba8ce72..cf638fe 100644
+---- a/lib/screens/settings_screen.dart
+-+++ b/lib/screens/settings_screen.dart
+-@@ -43,6 +43,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   List<String> _pendingAdds = [];
+-   List<String> _pendingInvites = [];
+-   List<String> _smsGateways = [];
+-+  bool _contentFilterEnabled = false;
+-+  bool _contentFilterDisablePending = false;
+-   String? _error;
+-   bool _loading = true;
+- 
+-@@ -72,6 +74,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-       _pendingAdds = _detailsOf(pending, RequestType.partnerAdd);
+-       _pendingInvites = _detailsOf(pending, RequestType.partnerInvite);
+-       _smsGateways = cfg.tamperAlertSmsGateways;
+-+      _contentFilterEnabled = cfg.adultContentFilterEnabled;
+-+      _contentFilterDisablePending = pending
+-+          .any((r) => r.type == RequestType.contentFilterDisable);
+-       // Auto-expand the Gmail section when it isn't configured yet.
+-       _gmailOpen =
+-           cfg.gmailAddress.isEmpty || cfg.gmailAppPassword.isEmpty;
+-@@ -185,6 +190,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     await _load();
+-   }
+- 
+-+  Future<void> _toggleContentFilter(bool value) async {
+-+    final res = value
+-+        ? await _api.contentFilterEnable()
+-+        : await _api.contentFilterDisable();
+-+    if (res.ok && res.immediate) {
+-+      _toast(value ? 'Strict content filter turned on' : 'Turned off');
+-+    } else if (res.ok && res.requestId != null) {
+-+      _toast('Request #${res.requestId} sent — turning it off needs '
+-+          "the first partner's approval");
+-+    } else {
+-+      _toast(res.error ?? 'Could not update the content filter', error: true);
+-+    }
+-+    await _load();
+-+  }
+-+
+-   @override
+-   Widget build(BuildContext context) {
+-     if (_loading) {
+-@@ -212,6 +232,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-           const Divider(height: 40, color: AppColors.gray200),
+-           _smsGatewaySection(),
+-           const Divider(height: 40, color: AppColors.gray200),
+-+          _contentFilterSection(),
+-+          const Divider(height: 40, color: AppColors.gray200),
+-           _debugLogSection(),
+-         ],
+-       ),
+-@@ -508,6 +530,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     );
+-   }
+- 
+-+  Widget _contentFilterSection() {
+-+    return Column(
+-+      crossAxisAlignment: CrossAxisAlignment.start,
+-+      children: [
+-+        Row(
+-+          children: [
+-+            Expanded(
+-+              child: Text('STRICT CONTENT FILTER', style: AppTheme.sectionLabel()),
+-+            ),
+-+            if (_contentFilterDisablePending)
+-+              _pendingLabel('Turn-off pending')
+-+            else
+-+              Switch(
+-+                value: _contentFilterEnabled,
+-+                onChanged: _toggleContentFilter,
+-+                activeColor: AppColors.teal,
+-+              ),
+-+          ],
+-+        ),
+-+        const SizedBox(height: 6),
+-+        const Text(
+-+          'When on, all web browsing is routed through a content-filtering '
+-+          'DNS resolver that automatically blocks pornography and other '
+-+          'adult sites — no need to add them to the blocklist yourself. '
+-+          'Turning it on applies immediately; turning it off needs your '
+-+          "first approval partner's OK, same as removing a blocked site.",
+-+          style: TextStyle(
+-+              fontSize: 12, color: AppColors.gray500, height: 1.5),
+-+        ),
+-+      ],
+-+    );
+-+  }
+-+
+-   Widget _partnerRow(String email, {required Widget trailing}) {
+-     return Container(
+-       margin: const EdgeInsets.only(bottom: 6),
+-diff --git a/lib/services/block_engine_service.dart b/lib/services/block_engine_service.dart
+-index b98036a..62098ee 100644
+---- a/lib/services/block_engine_service.dart
+-+++ b/lib/services/block_engine_service.dart
+-@@ -223,6 +223,11 @@ class BlockEngineService {
+-           cfg.approverEmails.remove(email);
+-           configChanged = true;
+-           break;
+-+
+-+        case RequestType.contentFilterDisable:
+-+          cfg.adultContentFilterEnabled = false;
+-+          configChanged = true;
+-+          break;
+-       }
+-     }
+- 
+-diff --git a/lib/services/local_api_service.dart b/lib/services/local_api_service.dart
+-index 0dec2b8..2844d2e 100644
+---- a/lib/services/local_api_service.dart
+-+++ b/lib/services/local_api_service.dart
+-@@ -326,4 +326,62 @@ class LocalApiService {
+-     await _storage.saveConfig(cfg);
+-     return const ApiResult(ok: true, immediate: true);
+-   }
+-+
+-+  /// Turns ON the strict adult-content filter. Tightening a restriction, so
+-+  /// it applies immediately — no approval needed. The native VPN service
+-+  /// picks up the change on its next ~3s refresh (see BlockVpnService.kt).
+-+  Future<ApiResult> contentFilterEnable() async {
+-+    final cfg = await _storage.loadConfig();
+-+    if (cfg.adultContentFilterEnabled) {
+-+      return const ApiResult(ok: true, immediate: true, added: false);
+-+    }
+-+    cfg.adultContentFilterEnabled = true;
+-+    await _storage.saveConfig(cfg);
+-+    await NativeBridge.instance.notifyStateChanged();
+-+    return const ApiResult(ok: true, immediate: true, added: true);
+-+  }
+-+
+-+  /// Turns OFF the strict adult-content filter. Loosening a restriction, so
+-+  /// (like partnersRemove) it goes through the first approval partner —
+-+  /// unless there are no partners configured yet, in which case there's no
+-+  /// one to gate it, so it applies immediately.
+-+  Future<ApiResult> contentFilterDisable() async {
+-+    final cfg = await _storage.loadConfig();
+-+    if (!cfg.adultContentFilterEnabled) {
+-+      return ApiResult.error('The content filter is already off.');
+-+    }
+-+    if (cfg.approverEmails.isEmpty) {
+-+      cfg.adultContentFilterEnabled = false;
+-+      await _storage.saveConfig(cfg);
+-+      await NativeBridge.instance.notifyStateChanged();
+-+      return const ApiResult(ok: true, immediate: true);
+-+    }
+-+    if (!cfg.isValid) {
+-+      return ApiResult.error(
+-+          'Finish setting up the Gmail account below before requesting changes.');
+-+    }
+-+    final state = await _storage.loadState();
+-+    final requests = await _storage.loadPendingRequests();
+-+    final reqId = state.takeNextId();
+-+    try {
+-+      final sent = await _email.sendApprovalEmail(
+-+        cfg,
+-+        reqId,
+-+        'Request to turn OFF the strict adult-content filter. Approve to '
+-+        'confirm, or deny to leave it on.',
+-+        recipients: [cfg.approverEmails.first],
+-+      );
+-+      requests.add(PendingRequest(
+-+        id: reqId,
+-+        type: RequestType.contentFilterDisable,
+-+        detail: 'adult_content_filter',
+-+        sentAt: DateTime.now(),
+-+        messageId: sent.messageId,
+-+      ));
+-+      await _storage.saveState(state, requests);
+-+      return ApiResult(ok: true, requestId: reqId);
+-+    } catch (e) {
+-+      return ApiResult.error("Couldn't send the request email: $e");
+-+    }
+-+  }
+- }
+--- 
+-2.43.0
+-
+diff --git a/blockit-full-fix.patch b/blockit-full-fix.patch
+deleted file mode 100644
+index ee053f2..0000000
+--- a/blockit-full-fix.patch
++++ /dev/null
+@@ -1,681 +0,0 @@
+-From 02ac5429ce8c42c56e7b09458a928f29f48c4903 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Sun, 9 Aug 2026 07:09:14 +0000
+-Subject: [PATCH] Re-apply dropped tappable-link + reliable-mailer fix, add
+- on-device debug log
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-The earlier phone-applied patch reported success but silently dropped most
+-of its content on GitHub (AndroidManifest queries block, the fixed
+-TamperAlertMailer SMTP client, pubspec's url_launcher dep, and the Settings
+-tappable-link UI never actually landed) — restoring all of that here.
+-
+-Also adds DebugLog: a small on-device ring-buffer log written from the
+-accessibility/VPN services (onServiceConnected, every blocking decision,
+-onDestroy/onRevoke, DNS allow/block decisions) and readable from a new
+-"Debug Log" section in Settings, so enforcement bugs can be diagnosed
+-without adb/root — which the previous debugging attempt got stuck on.
+----
+- android/app/src/main/AndroidManifest.xml      |   5 +
+- .../mobile/BlockAccessibilityService.kt       |  19 ++-
+- .../com/blockit/mobile/BlockVpnService.kt     |   5 +
+- .../kotlin/com/blockit/mobile/DebugLog.kt     |  63 ++++++++
+- .../kotlin/com/blockit/mobile/MainActivity.kt |   6 +
+- .../com/blockit/mobile/TamperAlertMailer.kt   | 153 ++++++++++++++----
+- lib/screens/settings_screen.dart              | 133 ++++++++++++++-
+- lib/services/native_bridge.dart               |  11 ++
+- pubspec.yaml                                  |   3 +
+- 9 files changed, 357 insertions(+), 41 deletions(-)
+- create mode 100644 android/app/src/main/kotlin/com/blockit/mobile/DebugLog.kt
+-
+-diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+-index f93fcdf..0589c11 100644
+---- a/android/app/src/main/AndroidManifest.xml
+-+++ b/android/app/src/main/AndroidManifest.xml
+-@@ -118,5 +118,10 @@
+-             <action android:name="android.intent.action.MAIN" />
+-             <category android:name="android.intent.category.LAUNCHER" />
+-         </intent>
+-+        <!-- Lets url_launcher open the Gmail App Password page in a browser. -->
+-+        <intent>
+-+            <action android:name="android.intent.action.VIEW" />
+-+            <data android:scheme="https" />
+-+        </intent>
+-     </queries>
+- </manifest>
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt b/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
+-index 181f13a..967dd8c 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/BlockAccessibilityService.kt
+-@@ -33,11 +33,24 @@ class BlockAccessibilityService : AccessibilityService() {
+-         "com.samsung.android.packageinstaller",
+-     )
+- 
+-+    /**
+-+     * Fires once when Android actually binds this service — i.e. proof the OS
+-+     * considers it live, distinct from the Settings toggle merely being on.
+-+     * If DebugLog never shows this line after enabling Accessibility, the
+-+     * service isn't actually running no matter what Settings displays.
+-+     */
+-+    override fun onServiceConnected() {
+-+        super.onServiceConnected()
+-+        DebugLog.log(this, "A11y", "onServiceConnected — service is bound and live")
+-+    }
+-+
+-     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+-         if (event == null) return
+-         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+- 
+-         val pkg = event.packageName?.toString() ?: return
+-+        val locked = JsonState.lockedAppPackages(this)
+-+        DebugLog.log(this, "A11y", "event pkg=$pkg lockedCount=${locked.size} locked=$locked")
+- 
+-         // Tamper detection: someone opened the system uninstall-confirmation
+-         // dialog (or the app-info page, which is where the Uninstall button
+-@@ -64,7 +77,6 @@ class BlockAccessibilityService : AccessibilityService() {
+-         // Ignore our own UI and the system launcher/home.
+-         if (pkg == packageName) return
+- 
+--        val locked = JsonState.lockedAppPackages(this)
+-         if (!locked.contains(pkg.lowercase())) {
+-             // User navigated away from a blocked app — reset the debounce.
+-             if (pkg != lastBlockedPackage) lastBlockedPackage = null
+-@@ -76,8 +88,10 @@ class BlockAccessibilityService : AccessibilityService() {
+-         lastBlockedPackage = pkg
+-         lastBlockedAt = now
+- 
+-+        DebugLog.log(this, "A11y", "BLOCKING pkg=$pkg — performing GLOBAL_ACTION_HOME")
+-         // Kick the user out immediately.
+--        performGlobalAction(GLOBAL_ACTION_HOME)
+-+        val homeOk = performGlobalAction(GLOBAL_ACTION_HOME)
+-+        DebugLog.log(this, "A11y", "performGlobalAction(HOME) returned $homeOk")
+-         EngineEvents.emit("app_blocked")
+- 
+-         if (!isRepeat) {
+-@@ -116,6 +130,7 @@ class BlockAccessibilityService : AccessibilityService() {
+-      * reported, not just a best-effort guess.
+-      */
+-     override fun onDestroy() {
+-+        DebugLog.log(this, "A11y", "onDestroy — service torn down, sending tamper alert")
+-         TamperAlertMailer.sendAlert(this, "accessibility_disabled")
+-         super.onDestroy()
+-     }
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt b/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-index f89f2c4..4569e8c 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/BlockVpnService.kt
+-@@ -84,11 +84,13 @@ class BlockVpnService : VpnService() {
+-         }
+- 
+-         val descriptor = builder.establish() ?: run {
+-+            DebugLog.log(this, "VPN", "builder.establish() returned null — VPN failed to start")
+-             stopVpn()
+-             return
+-         }
+-         tun = descriptor
+-         running = true
+-+        DebugLog.log(this, "VPN", "started, lockedDomains=$lockedDomains")
+-         EngineEvents.emit("vpn_started")
+- 
+-         worker = Thread { runLoop(descriptor) }.also { it.start() }
+-@@ -171,9 +173,11 @@ class BlockVpnService : VpnService() {
+-             (packet[udpStart + 1].toInt() and 0xFF)
+- 
+-         val answer: ByteArray = if (isBlocked(domain)) {
+-+            DebugLog.log(this, "VPN", "DNS BLOCKED domain=$domain")
+-             EngineEvents.emit("dns_blocked")
+-             buildNxDomain(dnsQuery)
+-         } else {
+-+            DebugLog.log(this, "VPN", "DNS allowed domain=$domain")
+-             forwardUpstream(dnsQuery, forwardSocket) ?: return null
+-         }
+- 
+-@@ -346,6 +350,7 @@ class BlockVpnService : VpnService() {
+-      * fire the alert right here rather than trying to detect it indirectly.
+-      */
+-     override fun onRevoke() {
+-+        DebugLog.log(this, "VPN", "onRevoke — VPN permission revoked, sending tamper alert")
+-         TamperAlertMailer.sendAlert(this, "vpn_revoked")
+-         EngineEvents.emit("vpn_stopped")
+-         super.onRevoke()
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/DebugLog.kt b/android/app/src/main/kotlin/com/blockit/mobile/DebugLog.kt
+-new file mode 100644
+-index 0000000..580f7a8
+---- /dev/null
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/DebugLog.kt
+-@@ -0,0 +1,63 @@
+-+package com.blockit.mobile
+-+
+-+import android.content.Context
+-+import java.io.File
+-+import java.text.SimpleDateFormat
+-+import java.util.Date
+-+import java.util.Locale
+-+
+-+/**
+-+ * DebugLog — a small on-device ring-buffer log so the accessibility/VPN
+-+ * enforcement services can be inspected without adb or root. Written to from
+-+ * exactly the code paths that have been silently failing (accessibility
+-+ * connect/disconnect, per-event package checks, VPN start/revoke), and read
+-+ * back through a MethodChannel call so Settings can show it as plain
+-+ * selectable text the user can copy and paste elsewhere.
+-+ *
+-+ * Deliberately dead simple (append + trim a text file) rather than a real
+-+ * logging framework — this only needs to survive long enough to catch one
+-+ * repro.
+-+ */
+-+object DebugLog {
+-+    private const val FILE_NAME = "debug_log.txt"
+-+    private const val MAX_LINES = 400
+-+    private val formatter = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+-+
+-+    @Synchronized
+-+    fun log(context: Context, tag: String, message: String) {
+-+        try {
+-+            val f = file(context)
+-+            f.appendText("${formatter.format(Date())} [$tag] $message\n")
+-+            trim(f)
+-+        } catch (e: Exception) {
+-+            // Logging must never be the thing that crashes a caller.
+-+        }
+-+    }
+-+
+-+    fun read(context: Context): String {
+-+        return try {
+-+            val f = file(context)
+-+            if (!f.exists() || f.length() == 0L) "(empty — nothing logged yet)" else f.readText()
+-+        } catch (e: Exception) {
+-+            "(error reading log: ${e.message})"
+-+        }
+-+    }
+-+
+-+    fun clear(context: Context) {
+-+        try {
+-+            file(context).writeText("")
+-+        } catch (e: Exception) {
+-+            // Ignore.
+-+        }
+-+    }
+-+
+-+    private fun file(context: Context): File =
+-+        File(context.getDir("app_flutter", Context.MODE_PRIVATE), FILE_NAME)
+-+
+-+    private fun trim(f: File) {
+-+        val lines = f.readLines()
+-+        if (lines.size > MAX_LINES) {
+-+            f.writeText(lines.takeLast(MAX_LINES).joinToString("\n", postfix = "\n"))
+-+        }
+-+    }
+-+}
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt b/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-index 32ea9f1..bbbd5dd 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-@@ -84,6 +84,12 @@ class MainActivity : FlutterActivity() {
+-                     result.success(null)
+-                 }
+- 
+-+                "getDebugLog" -> result.success(DebugLog.read(this))
+-+                "clearDebugLog" -> {
+-+                    DebugLog.clear(this)
+-+                    result.success(null)
+-+                }
+-+
+-                 else -> result.notImplemented()
+-             }
+-         }
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-index b193ba2..4320463 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-@@ -1,12 +1,19 @@
+- package com.blockit.mobile
+- 
+-+import android.app.Notification
+-+import android.app.NotificationChannel
+-+import android.app.NotificationManager
+- import android.content.Context
+-+import android.os.Build
+- import android.util.Base64
+- import android.util.Log
+- import java.io.BufferedReader
+-+import java.io.IOException
+- import java.io.InputStreamReader
+- import java.io.PrintWriter
+- import java.net.InetSocketAddress
+-+import java.net.Socket
+-+import javax.net.ssl.SSLSocket
+- import javax.net.ssl.SSLSocketFactory
+- 
+- /**
+-@@ -33,6 +40,8 @@ object TamperAlertMailer {
+-     private const val SMTP_HOST = "smtp.gmail.com"
+-     private const val SMTP_PORT = 465
+-     private const val COOLDOWN_MS = 60_000L // don't spam if a screen re-fires
+-+    private const val RESULT_CHANNEL_ID = "blockit_tamper_alert_result"
+-+    private const val RESULT_NOTIFICATION_ID = 1003
+- 
+-     private val lastSentAt = HashMap<String, Long>()
+- 
+-@@ -41,6 +50,11 @@ object TamperAlertMailer {
+-      * must never run on the main/event thread) and returns immediately.
+-      * [reason] is a short machine key (e.g. "accessibility_disabled") used
+-      * both for the cooldown bucket and to pick the human-readable message.
+-+     *
+-+     * Posts a plain (non-ongoing) notification with the outcome — success or
+-+     * the specific failure — so a failure is never silent. There's no other
+-+     * place to surface this: the moment this fires is often exactly when the
+-+     * Flutter UI isn't on screen to show an in-app error.
+-      */
+-     fun sendAlert(context: Context, reason: String) {
+-         val now = System.currentTimeMillis()
+-@@ -48,15 +62,25 @@ object TamperAlertMailer {
+-         if (now - last < COOLDOWN_MS) return
+-         lastSentAt[reason] = now
+- 
+--        // Snapshot everything we need from disk on the calling thread — the
+--        // Context reference itself shouldn't be captured across threads any
+--        // longer than necessary.
+--        val cfg = readConfig(context) ?: return
+-+        val appContext = context.applicationContext
+-+        val cfg = readConfig(appContext)
+-+        if (cfg == null) {
+-+            postResultNotification(
+-+                appContext, reason, success = false,
+-+                detail = "No Gmail account / approver configured yet.",
+-+            )
+-+            return
+-+        }
+-         Thread {
+-             try {
+-                 send(cfg, reason)
+-+                postResultNotification(appContext, reason, success = true, detail = null)
+-             } catch (e: Exception) {
+-                 Log.w(TAG, "Failed to send tamper alert for $reason", e)
+-+                postResultNotification(
+-+                    appContext, reason, success = false,
+-+                    detail = e.message ?: e.javaClass.simpleName,
+-+                )
+-             }
+-         }.start()
+-     }
+-@@ -111,44 +135,105 @@ object TamperAlertMailer {
+-         else -> Pair("BlockIT alert", "A tamper attempt ($reason) was detected on this device.")
+-     }
+- 
+-+    /**
+-+     * Local (device-side) notification confirming what happened, shown on the
+-+     * SAME phone as a diagnostic — not sent to the approver. Lets you verify
+-+     * a tamper alert actually went out (or see exactly why it didn't) without
+-+     * needing a computer + adb hooked up to read logs.
+-+     */
+-+    private fun postResultNotification(
+-+        context: Context,
+-+        reason: String,
+-+        success: Boolean,
+-+        detail: String?,
+-+    ) {
+-+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-+            val channel = NotificationChannel(
+-+                RESULT_CHANNEL_ID,
+-+                "Tamper alert status",
+-+                NotificationManager.IMPORTANCE_DEFAULT,
+-+            ).apply { description = "Confirms whether a tamper alert email/text was sent." }
+-+            nm.createNotificationChannel(channel)
+-+        }
+-+        val title = if (success) "Tamper alert sent" else "Tamper alert FAILED to send"
+-+        val text = if (success) {
+-+            "Notified your approver about: $reason"
+-+        } else {
+-+            "Reason: $reason. ${detail ?: "Unknown error."}"
+-+        }
+-+        val builder = Notification.Builder(context, RESULT_CHANNEL_ID)
+-+            .setContentTitle(title)
+-+            .setContentText(text)
+-+            .setStyle(Notification.BigTextStyle().bigText(text))
+-+            .setSmallIcon(
+-+                if (success) android.R.drawable.stat_sys_warning
+-+                else android.R.drawable.stat_notify_error
+-+            )
+-+            .setAutoCancel(true)
+-+        nm.notify(RESULT_NOTIFICATION_ID, builder.build())
+-+    }
+-+
+-+    /** Reads one SMTP response and throws if the status code isn't 2xx/3xx. */
+-+    private fun BufferedReader.readSmtpResponse(context: String): String {
+-+        val sb = StringBuilder()
+-+        var line = readLine() ?: throw IOException("$context: connection closed unexpectedly")
+-+        while (true) {
+-+            sb.append(line).append('\n')
+-+            // Multi-line SMTP responses use "250-" for all but the last line,
+-+            // which uses "250 ". Stop once we hit a line with a space at index 3.
+-+            if (line.length < 4 || line[3] != '-') break
+-+            line = readLine() ?: throw IOException("$context: connection closed mid-response")
+-+        }
+-+        val code = sb.toString().take(3).toIntOrNull()
+-+        if (code == null || code >= 400) {
+-+            throw IOException("$context failed: ${sb.toString().trim()}")
+-+        }
+-+        return sb.toString()
+-+    }
+-+
+-     private fun send(cfg: MailConfig, reason: String) {
+-         val (subject, body) = subjectAndBodyFor(reason)
+--        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+--        factory.createSocket().use { socket ->
+--            socket.connect(InetSocketAddress(SMTP_HOST, SMTP_PORT), 15_000)
+--            socket.soTimeout = 15_000
+--            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+--            val writer = PrintWriter(socket.getOutputStream(), true)
+- 
+--            fun readResponse(): String {
+--                val sb = StringBuilder()
+--                var line = reader.readLine()
+--                while (line != null) {
+--                    sb.append(line).append('\n')
+--                    // Multi-line SMTP responses use "250-" for all but the last line,
+--                    // which uses "250 ". Stop once we hit a line with a space at index 3.
+--                    if (line.length < 4 || line[3] != '-') break
+--                    line = reader.readLine()
+--                }
+--                return sb.toString()
+--            }
+-+        // Connect a plain socket first (with a real, enforceable connect
+-+        // timeout), THEN layer TLS on top of it — createSocket(host, port)
+-+        // directly can hang indefinitely on a bad network, and the no-arg
+-+        // createSocket()+connect() combo used previously doesn't reliably set
+-+        // up SNI on all Android/JSSE versions, which some mail servers
+-+        // (including Gmail) can reject during the handshake. Wrapping an
+-+        // already-connected plain socket is the documented reliable pattern.
+-+        val plain = Socket()
+-+        plain.connect(InetSocketAddress(SMTP_HOST, SMTP_PORT), 15_000)
+-+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+-+        val socket = factory.createSocket(plain, SMTP_HOST, SMTP_PORT, true) as SSLSocket
+-+        socket.soTimeout = 15_000
+-+        socket.use {
+-+            it.startHandshake()
+-+            val reader = BufferedReader(InputStreamReader(it.getInputStream(), Charsets.UTF_8))
+-+            val writer = PrintWriter(it.getOutputStream(), true)
+- 
+--            fun command(cmd: String): String {
+-+            fun command(cmd: String, label: String): String {
+-                 writer.print(cmd + "\r\n")
+-                 writer.flush()
+--                return readResponse()
+-+                return reader.readSmtpResponse(label)
+-             }
+- 
+--            readResponse() // server greeting
+--            command("EHLO blockit.mobile")
+--            command("AUTH LOGIN")
+--            command(Base64.encodeToString(cfg.gmailAddress.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+--            command(Base64.encodeToString(cfg.appPassword.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+--            command("MAIL FROM:<${cfg.gmailAddress}>")
+-+            reader.readSmtpResponse("greeting")
+-+            command("EHLO blockit.mobile", "EHLO")
+-+            command("AUTH LOGIN", "AUTH LOGIN")
+-+            command(
+-+                Base64.encodeToString(cfg.gmailAddress.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
+-+                "username",
+-+            )
+-+            command(
+-+                Base64.encodeToString(cfg.appPassword.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
+-+                "password (check the Gmail App Password in Settings)",
+-+            )
+-+            command("MAIL FROM:<${cfg.gmailAddress}>", "MAIL FROM")
+-             for (to in cfg.recipients) {
+--                command("RCPT TO:<$to>")
+-+                command("RCPT TO:<$to>", "RCPT TO:<$to>")
+-             }
+--            command("DATA")
+-+            command("DATA", "DATA")
+-             val toHeader = cfg.recipients.joinToString(", ")
+-             val message = buildString {
+-                 append("From: BlockIT <${cfg.gmailAddress}>\r\n")
+-@@ -161,8 +246,8 @@ object TamperAlertMailer {
+-             }
+-             writer.print(message)
+-             writer.flush()
+--            readResponse()
+--            command("QUIT")
+-+            reader.readSmtpResponse("message body")
+-+            command("QUIT", "QUIT")
+-         }
+-     }
+- }
+-diff --git a/lib/screens/settings_screen.dart b/lib/screens/settings_screen.dart
+-index 34b2f4f..ba8ce72 100644
+---- a/lib/screens/settings_screen.dart
+-+++ b/lib/screens/settings_screen.dart
+-@@ -9,10 +9,13 @@
+- ///   * A close (X) affordance (the AppBar back button here).
+- library;
+- 
+-+import 'package:flutter/gestures.dart';
+- import 'package:flutter/material.dart';
+-+import 'package:url_launcher/url_launcher.dart';
+- 
+- import '../models/pending_request.dart';
+- import '../services/local_api_service.dart';
+-+import '../services/native_bridge.dart';
+- import '../theme/app_theme.dart';
+- 
+- class SettingsScreen extends StatefulWidget {
+-@@ -29,6 +32,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   final _passwordController = TextEditingController();
+-   final _partnerController = TextEditingController();
+-   final _smsGatewayController = TextEditingController();
+-+  late final TapGestureRecognizer _appPasswordsLinkRecognizer =
+-+      TapGestureRecognizer()..onTap = _openAppPasswordsPage;
+- 
+-   bool _gmailOpen = false;
+-   bool _obscurePassword = true;
+-@@ -41,6 +46,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   String? _error;
+-   bool _loading = true;
+- 
+-+  // Debug log — on-device diagnostics for the accessibility/VPN enforcement
+-+  // services, since their whole point is running without the Flutter engine
+-+  // being alive, so in-app print()/breakpoints can't see them.
+-+  bool _debugOpen = false;
+-+  String _debugLog = '';
+-+
+-   @override
+-   void initState() {
+-     super.initState();
+-@@ -71,12 +82,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   List<String> _detailsOf(List<PendingRequest> reqs, RequestType type) =>
+-       reqs.where((r) => r.type == type).map((r) => r.detail).toList();
+- 
+-+  Future<void> _openAppPasswordsPage() async {
+-+    final uri = Uri.parse('https://myaccount.google.com/apppasswords');
+-+    try {
+-+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+-+    } catch (_) {
+-+      _toast(
+-+          'Could not open the link — visit myaccount.google.com/apppasswords '
+-+          'in your browser.',
+-+          error: true);
+-+    }
+-+  }
+-+
+-+  Future<void> _refreshDebugLog() async {
+-+    final log = await NativeBridge.instance.getDebugLog();
+-+    if (mounted) setState(() => _debugLog = log);
+-+  }
+-+
+-+  Future<void> _clearDebugLog() async {
+-+    await NativeBridge.instance.clearDebugLog();
+-+    await _refreshDebugLog();
+-+  }
+-+
+-   @override
+-   void dispose() {
+-     _gmailController.dispose();
+-     _passwordController.dispose();
+-     _partnerController.dispose();
+-     _smsGatewayController.dispose();
+-+    _appPasswordsLinkRecognizer.dispose();
+-     super.dispose();
+-   }
+- 
+-@@ -177,11 +211,87 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-           _partnerSection(),
+-           const Divider(height: 40, color: AppColors.gray200),
+-           _smsGatewaySection(),
+-+          const Divider(height: 40, color: AppColors.gray200),
+-+          _debugLogSection(),
+-         ],
+-       ),
+-     );
+-   }
+- 
+-+  Widget _debugLogSection() {
+-+    return Column(
+-+      crossAxisAlignment: CrossAxisAlignment.start,
+-+      children: [
+-+        InkWell(
+-+          onTap: () {
+-+            setState(() => _debugOpen = !_debugOpen);
+-+            if (_debugOpen) _refreshDebugLog();
+-+          },
+-+          child: Padding(
+-+            padding: const EdgeInsets.symmetric(vertical: 4),
+-+            child: Row(
+-+              children: [
+-+                Expanded(
+-+                  child: Text('DEBUG LOG', style: AppTheme.sectionLabel()),
+-+                ),
+-+                Icon(_debugOpen ? Icons.expand_less : Icons.expand_more,
+-+                    size: 20, color: AppColors.gray500),
+-+              ],
+-+            ),
+-+          ),
+-+        ),
+-+        if (_debugOpen) ...[
+-+          const SizedBox(height: 10),
+-+          const Text(
+-+            'Raw record of what the app-blocking and site-blocking services '
+-+            'have actually done on this device — useful for figuring out why '
+-+            'something did or didn\'t get blocked/alerted. Tap Refresh after '
+-+            'trying to open a blocked app or toggling Accessibility off.',
+-+            style: TextStyle(
+-+                fontSize: 12, color: AppColors.gray500, height: 1.5),
+-+          ),
+-+          const SizedBox(height: 10),
+-+          Row(
+-+            children: [
+-+              FilledButton(
+-+                  onPressed: _refreshDebugLog, child: const Text('Refresh')),
+-+              const SizedBox(width: 8),
+-+              TextButton(
+-+                onPressed: _clearDebugLog,
+-+                style: TextButton.styleFrom(foregroundColor: AppColors.red),
+-+                child: const Text('Clear'),
+-+              ),
+-+            ],
+-+          ),
+-+          const SizedBox(height: 10),
+-+          Container(
+-+            width: double.infinity,
+-+            padding: const EdgeInsets.all(10),
+-+            decoration: BoxDecoration(
+-+              color: const Color(0xFFF9FAFB),
+-+              border: Border.all(color: AppColors.gray200),
+-+              borderRadius: BorderRadius.circular(AppRadius.sm),
+-+            ),
+-+            child: SelectableText(
+-+              _debugLog.isEmpty
+-+                  ? 'Tap Refresh to load the log.'
+-+                  : _debugLog,
+-+              style: const TextStyle(
+-+                  fontSize: 11,
+-+                  fontFamily: 'monospace',
+-+                  color: Color(0xFF374151)),
+-+            ),
+-+          ),
+-+          const SizedBox(height: 6),
+-+          const Text(
+-+            'Long-press the text above to select all, then copy it to share.',
+-+            style: TextStyle(fontSize: 11, color: AppColors.gray500),
+-+          ),
+-+        ],
+-+      ],
+-+    );
+-+  }
+-+
+-   Widget _gmailSection() {
+-     return Column(
+-       crossAxisAlignment: CrossAxisAlignment.start,
+-@@ -227,11 +337,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-             ),
+-           ),
+-           const SizedBox(height: 8),
+--          const Text(
+--            'Not your normal Gmail password — generate one at '
+--            'myaccount.google.com/apppasswords (needs 2-Step Verification on '
+--            'first).',
+--            style: TextStyle(fontSize: 12, color: AppColors.gray500),
+-+          RichText(
+-+            text: TextSpan(
+-+              style: const TextStyle(fontSize: 12, color: AppColors.gray500),
+-+              children: [
+-+                const TextSpan(
+-+                    text: 'Not your normal Gmail password — generate one '
+-+                        'at '),
+-+                TextSpan(
+-+                  text: 'myaccount.google.com/apppasswords',
+-+                  style: const TextStyle(
+-+                      color: AppColors.teal,
+-+                      decoration: TextDecoration.underline,
+-+                      fontWeight: FontWeight.w600),
+-+                  recognizer: _appPasswordsLinkRecognizer,
+-+                ),
+-+                const TextSpan(text: ' (needs 2-Step Verification on first).'),
+-+              ],
+-+            ),
+-           ),
+-           if (_error != null) ...[
+-             const SizedBox(height: 8),
+-diff --git a/lib/services/native_bridge.dart b/lib/services/native_bridge.dart
+-index 753fbec..c312321 100644
+---- a/lib/services/native_bridge.dart
+-+++ b/lib/services/native_bridge.dart
+-@@ -95,6 +95,17 @@ class NativeBridge {
+-   /// after the engine changes locks), so enforcement reacts without waiting.
+-   Future<void> notifyStateChanged() => _invoke('notifyStateChanged');
+- 
+-+  // ---- On-device debug log ---------------------------------------------------
+-+
+-+  /// Reads the native DebugLog ring buffer — a plain-text record of what the
+-+  /// accessibility/VPN services have actually done, written specifically so
+-+  /// enforcement bugs can be diagnosed on-device without adb or root.
+-+  Future<String> getDebugLog() async =>
+-+      (await _channel.invokeMethod<String>('getDebugLog')) ??
+-+      '(no debug log available)';
+-+
+-+  Future<void> clearDebugLog() => _invoke('clearDebugLog');
+-+
+-   Future<void> _invoke(String method) async {
+-     try {
+-       await _channel.invokeMethod(method);
+-diff --git a/pubspec.yaml b/pubspec.yaml
+-index a44d007..70a6702 100644
+---- a/pubspec.yaml
+-+++ b/pubspec.yaml
+-@@ -34,6 +34,9 @@ dependencies:
+- 
+-   cupertino_icons: ^1.0.8
+- 
+-+  # Opens links in the device's browser (e.g. the Gmail App Password page).
+-+  url_launcher: ^6.3.1
+-+
+- dev_dependencies:
+-   flutter_test:
+-     sdk: flutter
+--- 
+-2.43.0
+-
+diff --git a/blockit-gradle-8.14.patch b/blockit-gradle-8.14.patch
+deleted file mode 100644
+index bbb9438..0000000
+--- a/blockit-gradle-8.14.patch
++++ /dev/null
+@@ -1,28 +0,0 @@
+-From 3969f95b01fa3751588fbb27c409b6c0b14f8eb3 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Fri, 14 Aug 2026 02:56:08 +0000
+-Subject: [PATCH] Bump Gradle wrapper to 8.14.2
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-CI's Flutter now requires Gradle >= 8.14.0 to apply the Flutter Gradle
+-plugin (we were on 8.13). AGP stays at 8.11.1 — no compatibility issue,
+-just Flutter's own minimum-Gradle check.
+----
+- android/gradle/wrapper/gradle-wrapper.properties | 2 +-
+- 1 file changed, 1 insertion(+), 1 deletion(-)
+-
+-diff --git a/android/gradle/wrapper/gradle-wrapper.properties b/android/gradle/wrapper/gradle-wrapper.properties
+-index 02767eb..53aec70 100644
+---- a/android/gradle/wrapper/gradle-wrapper.properties
+-+++ b/android/gradle/wrapper/gradle-wrapper.properties
+-@@ -2,4 +2,4 @@ distributionBase=GRADLE_USER_HOME
+- distributionPath=wrapper/dists
+- zipStoreBase=GRADLE_USER_HOME
+- zipStorePath=wrapper/dists
+--distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-all.zip
+-+distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.2-all.zip
+--- 
+-2.43.0
+-
+diff --git a/blockit-inperson-pin.patch b/blockit-inperson-pin.patch
+deleted file mode 100644
+index 4d624ed..0000000
+--- a/blockit-inperson-pin.patch
++++ /dev/null
+@@ -1,824 +0,0 @@
+-From 109702d789c8a6589ad05bf22258335a03ab8e57 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Tue, 11 Aug 2026 18:21:47 +0000
+-Subject: [PATCH] Add in-person PIN unlock with mandatory tamper alert
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-Adds a numeric PIN (set up in Settings, salted SHA-256 hash only —
+-the PIN itself is never stored) that unlocks a blocked app or site
+-immediately on-device, for when the approval partner is physically
+-present instead of reachable by email. Bypassing the usual approval
+-step is the whole point, so using the PIN always fires the same
+-tamper-alert email/text used for uninstall attempts and
+-accessibility/VPN tampering, so it can never be used quietly.
+----
+- .../kotlin/com/blockit/mobile/MainActivity.kt |   7 +
+- .../com/blockit/mobile/TamperAlertMailer.kt   |  19 +-
+- lib/models/app_config.dart                    |  24 +++
+- lib/screens/home_screen.dart                  |  27 ++-
+- lib/screens/settings_screen.dart              | 116 ++++++++++++
+- lib/services/block_engine_service.dart        |  23 +++
+- lib/services/local_api_service.dart           |  61 +++++++
+- lib/services/native_bridge.dart               |  20 ++
+- lib/services/pin_service.dart                 |  30 +++
+- lib/widgets/item_card.dart                    |  19 ++
+- lib/widgets/pin_unlock_sheet.dart             | 171 ++++++++++++++++++
+- pubspec.yaml                                  |   4 +
+- 12 files changed, 516 insertions(+), 5 deletions(-)
+- create mode 100644 lib/services/pin_service.dart
+- create mode 100644 lib/widgets/pin_unlock_sheet.dart
+-
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt b/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-index bbbd5dd..9af20d7 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/MainActivity.kt
+-@@ -90,6 +90,13 @@ class MainActivity : FlutterActivity() {
+-                     result.success(null)
+-                 }
+- 
+-+                "sendTamperAlert" -> {
+-+                    val reason = call.argument<String>("reason") ?: "pin_unlock"
+-+                    val detail = call.argument<String>("detail")
+-+                    TamperAlertMailer.sendAlert(this, reason, detail)
+-+                    result.success(null)
+-+                }
+-+
+-                 else -> result.notImplemented()
+-             }
+-         }
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-index 4320463..ce5cf4f 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-@@ -55,8 +55,13 @@ object TamperAlertMailer {
+-      * the specific failure — so a failure is never silent. There's no other
+-      * place to surface this: the moment this fires is often exactly when the
+-      * Flutter UI isn't on screen to show an in-app error.
+-+     *
+-+     * [extraDetail] is optional free text appended to the email body — used
+-+     * by the in-person PIN flow (called from Dart via MainActivity's
+-+     * "sendTamperAlert") to say exactly what got unlocked, since "pin_unlock"
+-+     * alone doesn't say which item.
+-      */
+--    fun sendAlert(context: Context, reason: String) {
+-+    fun sendAlert(context: Context, reason: String, extraDetail: String? = null) {
+-         val now = System.currentTimeMillis()
+-         val last = lastSentAt[reason] ?: 0L
+-         if (now - last < COOLDOWN_MS) return
+-@@ -73,7 +78,7 @@ object TamperAlertMailer {
+-         }
+-         Thread {
+-             try {
+--                send(cfg, reason)
+-+                send(cfg, reason, extraDetail)
+-                 postResultNotification(appContext, reason, success = true, detail = null)
+-             } catch (e: Exception) {
+-                 Log.w(TAG, "Failed to send tamper alert for $reason", e)
+-@@ -132,6 +137,11 @@ object TamperAlertMailer {
+-             "Someone just opened the \"Uninstall BlockIT\" confirmation screen on this " +
+-                 "device. BlockIT is still installed for now, but you may want to check in.",
+-         )
+-+        "pin_unlock" -> Pair(
+-+            "BlockIT alert: In-person PIN used to unlock something",
+-+            "The in-person PIN was just used on this device to unlock a blocked app or " +
+-+                "site immediately, without going through the usual email approval.",
+-+        )
+-         else -> Pair("BlockIT alert", "A tamper attempt ($reason) was detected on this device.")
+-     }
+- 
+-@@ -192,8 +202,9 @@ object TamperAlertMailer {
+-         return sb.toString()
+-     }
+- 
+--    private fun send(cfg: MailConfig, reason: String) {
+--        val (subject, body) = subjectAndBodyFor(reason)
+-+    private fun send(cfg: MailConfig, reason: String, extraDetail: String? = null) {
+-+        val (subject, baseBody) = subjectAndBodyFor(reason)
+-+        val body = if (extraDetail.isNullOrBlank()) baseBody else "$baseBody\n\n$extraDetail"
+- 
+-         // Connect a plain socket first (with a real, enforceable connect
+-         // timeout), THEN layer TLS on top of it — createSocket(host, port)
+-diff --git a/lib/models/app_config.dart b/lib/models/app_config.dart
+-index f2c293e..a435016 100644
+---- a/lib/models/app_config.dart
+-+++ b/lib/models/app_config.dart
+-@@ -36,6 +36,20 @@ class AppConfig {
+-   /// right away, turning it OFF goes through the approval-request flow.
+-   bool adultContentFilterEnabled;
+- 
+-+  /// Salted SHA-256 hash of the "in-person PIN" (see PinService) — a quick
+-+  /// numeric PIN that unlocks an item immediately on-device, bypassing the
+-+  /// email-approval flow, for when the approval partner is physically
+-+  /// present. Empty means no PIN has been set up. The raw PIN is never
+-+  /// stored — only this hash and its salt.
+-+  String inPersonPinHash;
+-+
+-+  /// Random salt paired with [inPersonPinHash]; regenerated every time the
+-+  /// PIN is (re)set.
+-+  String inPersonPinSalt;
+-+
+-+  /// True once a PIN has actually been configured.
+-+  bool get hasInPersonPin => inPersonPinHash.isNotEmpty;
+-+
+-   /// Fixed at 10s, mirroring CONFIG_DEFAULTS["check_interval_seconds"] — the
+-   /// engine re-checks locks and polls IMAP on this cadence. Not user-editable.
+-   final int checkIntervalSeconds;
+-@@ -55,6 +69,8 @@ class AppConfig {
+-     List<String>? approverEmails,
+-     List<String>? tamperAlertSmsGateways,
+-     this.adultContentFilterEnabled = false,
+-+    this.inPersonPinHash = '',
+-+    this.inPersonPinSalt = '',
+-     this.checkIntervalSeconds = 10,
+-     this.unlockDurationDefault = 30,
+-     this.cooldownBetweenUnlockRequestsMinutes = 10,
+-@@ -87,6 +103,8 @@ class AppConfig {
+-       tamperAlertSmsGateways: smsGateways,
+-       adultContentFilterEnabled:
+-           (json['adult_content_filter_enabled'] as bool?) ?? false,
+-+      inPersonPinHash: (json['in_person_pin_hash'] ?? '').toString(),
+-+      inPersonPinSalt: (json['in_person_pin_salt'] ?? '').toString(),
+-       // check_interval_seconds and cooldown are FORCED to their defaults on
+-       // every load in the Windows app (see _FORCED_KEYS) — do the same here so
+-       // a stale saved value can't override them.
+-@@ -102,6 +120,8 @@ class AppConfig {
+-         'approver_emails': approverEmails,
+-         'tamper_alert_sms_gateways': tamperAlertSmsGateways,
+-         'adult_content_filter_enabled': adultContentFilterEnabled,
+-+        'in_person_pin_hash': inPersonPinHash,
+-+        'in_person_pin_salt': inPersonPinSalt,
+-         'unlock_duration_minutes': unlockDurationDefault,
+-         'check_interval_seconds': checkIntervalSeconds,
+-         'cooldown_between_unlock_requests_minutes':
+-@@ -127,6 +147,8 @@ class AppConfig {
+-     List<String>? approverEmails,
+-     List<String>? tamperAlertSmsGateways,
+-     bool? adultContentFilterEnabled,
+-+    String? inPersonPinHash,
+-+    String? inPersonPinSalt,
+-   }) =>
+-       AppConfig(
+-         gmailAddress: gmailAddress ?? this.gmailAddress,
+-@@ -136,6 +158,8 @@ class AppConfig {
+-             List<String>.from(this.tamperAlertSmsGateways),
+-         adultContentFilterEnabled:
+-             adultContentFilterEnabled ?? this.adultContentFilterEnabled,
+-+        inPersonPinHash: inPersonPinHash ?? this.inPersonPinHash,
+-+        inPersonPinSalt: inPersonPinSalt ?? this.inPersonPinSalt,
+-         checkIntervalSeconds: checkIntervalSeconds,
+-         unlockDurationDefault: unlockDurationDefault,
+-         cooldownBetweenUnlockRequestsMinutes:
+-diff --git a/lib/screens/home_screen.dart b/lib/screens/home_screen.dart
+-index 2cdf595..b7ee851 100644
+---- a/lib/screens/home_screen.dart
+-+++ b/lib/screens/home_screen.dart
+-@@ -23,6 +23,7 @@ import '../services/local_api_service.dart';
+- import '../services/native_bridge.dart';
+- import '../theme/app_theme.dart';
+- import '../widgets/item_card.dart';
+-+import '../widgets/pin_unlock_sheet.dart';
+- import '../widgets/request_card.dart';
+- import '../widgets/section_header.dart';
+- import '../widgets/unlock_duration_sheet.dart';
+-@@ -41,6 +42,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+-   final TextEditingController _siteController = TextEditingController();
+- 
+-   StatusSnapshot? _snapshot;
+-+  bool _hasPin = false;
+-   Timer? _pollTimer;
+-   StreamSubscription<String>? _eventSub;
+-   StreamSubscription<void>? _engineSub;
+-@@ -75,7 +77,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+- 
+-   Future<void> _refresh() async {
+-     final snap = await _api.status();
+--    if (mounted) setState(() => _snapshot = snap);
+-+    final cfg = await _api.getSettings();
+-+    if (mounted) {
+-+      setState(() {
+-+        _snapshot = snap;
+-+        _hasPin = cfg.hasInPersonPin;
+-+      });
+-+    }
+-   }
+- 
+-   void _confirm(String message, {bool error = false}) {
+-@@ -100,6 +108,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+-     _refresh();
+-   }
+- 
+-+  Future<void> _unlockWithPin(ItemStatus s) async {
+-+    final result = await PinUnlockSheet.show(context, s.item.name);
+-+    if (result == null) return;
+-+    final res = await _api.unlockWithPin(s.item, result.pin,
+-+        duration: result.duration);
+-+    if (res.ok) {
+-+      _confirm(
+-+          'Unlocked "${s.item.name}" with PIN — your approval partner has '
+-+          'been alerted.');
+-+    } else {
+-+      _confirm(res.error ?? 'Could not unlock with that PIN', error: true);
+-+    }
+-+    _refresh();
+-+  }
+-+
+-   Future<void> _lockNow(ItemStatus s) async {
+-     await _api.lockNow(item: s.item);
+-     _confirm('Locked "${s.item.name}"');
+-@@ -243,6 +266,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+-                     onLockNow: () => _lockNow(s),
+-                     onRequestRemove: () => _requestRemove(s),
+-                     onCountdownExpired: _refresh,
+-+                    hasPin: _hasPin,
+-+                    onUnlockWithPin: () => _unlockWithPin(s),
+-                   )),
+-             const SectionHeader('Add to block list', noApproval: true),
+-             _addAppCard(),
+-diff --git a/lib/screens/settings_screen.dart b/lib/screens/settings_screen.dart
+-index cf638fe..f1eb4bd 100644
+---- a/lib/screens/settings_screen.dart
+-+++ b/lib/screens/settings_screen.dart
+-@@ -32,6 +32,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   final _passwordController = TextEditingController();
+-   final _partnerController = TextEditingController();
+-   final _smsGatewayController = TextEditingController();
+-+  final _pinController = TextEditingController();
+-+  final _pinConfirmController = TextEditingController();
+-   late final TapGestureRecognizer _appPasswordsLinkRecognizer =
+-       TapGestureRecognizer()..onTap = _openAppPasswordsPage;
+- 
+-@@ -45,6 +47,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   List<String> _smsGateways = [];
+-   bool _contentFilterEnabled = false;
+-   bool _contentFilterDisablePending = false;
+-+  bool _hasPin = false;
+-+  bool _pinOpen = false;
+-+  bool _obscurePin = true;
+-   String? _error;
+-   bool _loading = true;
+- 
+-@@ -77,6 +82,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-       _contentFilterEnabled = cfg.adultContentFilterEnabled;
+-       _contentFilterDisablePending = pending
+-           .any((r) => r.type == RequestType.contentFilterDisable);
+-+      _hasPin = cfg.hasInPersonPin;
+-       // Auto-expand the Gmail section when it isn't configured yet.
+-       _gmailOpen =
+-           cfg.gmailAddress.isEmpty || cfg.gmailAppPassword.isEmpty;
+-@@ -115,6 +121,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     _passwordController.dispose();
+-     _partnerController.dispose();
+-     _smsGatewayController.dispose();
+-+    _pinController.dispose();
+-+    _pinConfirmController.dispose();
+-     _appPasswordsLinkRecognizer.dispose();
+-     super.dispose();
+-   }
+-@@ -205,6 +213,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     await _load();
+-   }
+- 
+-+  Future<void> _savePin() async {
+-+    final pin = _pinController.text.trim();
+-+    final confirm = _pinConfirmController.text.trim();
+-+    if (pin != confirm) {
+-+      _toast('PINs don\'t match', error: true);
+-+      return;
+-+    }
+-+    final res = await _api.setInPersonPin(pin);
+-+    if (res.ok) {
+-+      _pinController.clear();
+-+      _pinConfirmController.clear();
+-+      _toast(_hasPin ? 'PIN changed' : 'In-person PIN set up');
+-+    } else {
+-+      _toast(res.error ?? 'Could not save the PIN', error: true);
+-+    }
+-+    await _load();
+-+  }
+-+
+-+  Future<void> _removePin() async {
+-+    await _api.removeInPersonPin();
+-+    _pinController.clear();
+-+    _pinConfirmController.clear();
+-+    _toast('In-person PIN removed');
+-+    await _load();
+-+  }
+-+
+-   @override
+-   Widget build(BuildContext context) {
+-     if (_loading) {
+-@@ -234,6 +268,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-           const Divider(height: 40, color: AppColors.gray200),
+-           _contentFilterSection(),
+-           const Divider(height: 40, color: AppColors.gray200),
+-+          _pinSection(),
+-+          const Divider(height: 40, color: AppColors.gray200),
+-           _debugLogSection(),
+-         ],
+-       ),
+-@@ -563,6 +599,86 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     );
+-   }
+- 
+-+  Widget _pinSection() {
+-+    return Column(
+-+      crossAxisAlignment: CrossAxisAlignment.start,
+-+      children: [
+-+        InkWell(
+-+          onTap: () => setState(() => _pinOpen = !_pinOpen),
+-+          child: Padding(
+-+            padding: const EdgeInsets.symmetric(vertical: 4),
+-+            child: Row(
+-+              children: [
+-+                Expanded(
+-+                  child: Text('IN-PERSON PIN', style: AppTheme.sectionLabel()),
+-+                ),
+-+                if (_hasPin) ...[
+-+                  _pendingLabel('PIN set'),
+-+                  const SizedBox(width: 8),
+-+                ],
+-+                Icon(_pinOpen ? Icons.expand_less : Icons.expand_more,
+-+                    size: 20, color: AppColors.gray500),
+-+              ],
+-+            ),
+-+          ),
+-+        ),
+-+        const SizedBox(height: 6),
+-+        const Text(
+-+          'A quick numeric PIN for unlocking a blocked app or site in person '
+-+          '— e.g. handing your partner the phone — instead of emailing for '
+-+          'approval. Using the PIN ALWAYS sends a tamper alert to your '
+-+          "approval partner(s) the moment it's used, so it can never bypass "
+-+          'blocking quietly.',
+-+          style: TextStyle(
+-+              fontSize: 12, color: AppColors.gray500, height: 1.5),
+-+        ),
+-+        if (_pinOpen) ...[
+-+          const SizedBox(height: 12),
+-+          TextField(
+-+            controller: _pinController,
+-+            obscureText: _obscurePin,
+-+            keyboardType: TextInputType.number,
+-+            decoration: InputDecoration(
+-+              hintText: _hasPin ? 'New 4-8 digit PIN' : '4-8 digit PIN',
+-+              suffixIcon: TextButton(
+-+                onPressed: () => setState(() => _obscurePin = !_obscurePin),
+-+                child: Text(_obscurePin ? 'Show' : 'Hide'),
+-+              ),
+-+            ),
+-+          ),
+-+          const SizedBox(height: 8),
+-+          TextField(
+-+            controller: _pinConfirmController,
+-+            obscureText: _obscurePin,
+-+            keyboardType: TextInputType.number,
+-+            decoration: const InputDecoration(hintText: 'Confirm PIN'),
+-+          ),
+-+          const SizedBox(height: 12),
+-+          Row(
+-+            children: [
+-+              Expanded(
+-+                child: FilledButton(
+-+                  onPressed: _savePin,
+-+                  style: FilledButton.styleFrom(
+-+                      padding: const EdgeInsets.symmetric(vertical: 12)),
+-+                  child: Text(_hasPin ? 'Change PIN' : 'Set PIN'),
+-+                ),
+-+              ),
+-+              if (_hasPin) ...[
+-+                const SizedBox(width: 8),
+-+                TextButton(
+-+                  onPressed: _removePin,
+-+                  style: TextButton.styleFrom(foregroundColor: AppColors.red),
+-+                  child: const Text('Remove'),
+-+                ),
+-+              ],
+-+            ],
+-+          ),
+-+        ],
+-+      ],
+-+    );
+-+  }
+-+
+-   Widget _partnerRow(String email, {required Widget trailing}) {
+-     return Container(
+-       margin: const EdgeInsets.only(bottom: 6),
+-diff --git a/lib/services/block_engine_service.dart b/lib/services/block_engine_service.dart
+-index 62098ee..1d276c2 100644
+---- a/lib/services/block_engine_service.dart
+-+++ b/lib/services/block_engine_service.dart
+-@@ -241,6 +241,29 @@ class BlockEngineService {
+-     await NativeBridge.instance.notifyStateChanged();
+-   }
+- 
+-+  /// Applies an unlock immediately, with NO email round-trip — used only by
+-+  /// the in-person PIN flow (LocalApiService.unlockWithPin). That flow fires
+-+  /// its own tamper alert as the safety net that normally would be "your
+-+  /// approver had to say yes"; this just writes the same state.json shape
+-+  /// applyReplies()'s unlock case would, so enforcement (JsonState.kt) picks
+-+  /// it up identically either way.
+-+  Future<void> applyDirectUnlock(BlockedItem item, String duration) async {
+-+    final state = await _storage.loadState();
+-+    final requests = await _storage.loadPendingRequests();
+-+    if (duration == 'indefinite') {
+-+      state.unlocks[item.key] =
+-+          const UnlockInfo(unlockedUntil: null, unlockedIndefinitely: true);
+-+    } else {
+-+      final until =
+-+          DateTime.now().add(Duration(minutes: int.parse(duration)));
+-+      state.unlocks[item.key] =
+-+          UnlockInfo(unlockedUntil: until, unlockedIndefinitely: false);
+-+    }
+-+    await _storage.saveState(state, requests);
+-+    _changes.add(null);
+-+    await NativeBridge.instance.notifyStateChanged();
+-+  }
+-+
+-   // ---- Request creation (mirrors request_unlock / dashboard endpoints) ------
+- 
+-   /// Ported from request_unlock() / dashboard_server request-unlock route.
+-diff --git a/lib/services/local_api_service.dart b/lib/services/local_api_service.dart
+-index 2844d2e..2202d2d 100644
+---- a/lib/services/local_api_service.dart
+-+++ b/lib/services/local_api_service.dart
+-@@ -24,6 +24,7 @@ import '../models/unlock_state.dart';
+- import 'block_engine_service.dart';
+- import 'email_service.dart';
+- import 'native_bridge.dart';
+-+import 'pin_service.dart';
+- import 'storage_service.dart';
+- 
+- /// Result of a request-submitting action, mirroring the JSON the dashboard
+-@@ -384,4 +385,64 @@ class LocalApiService {
+-       return ApiResult.error("Couldn't send the request email: $e");
+-     }
+-   }
+-+
+-+  // ---- In-person PIN ----------------------------------------------------
+-+
+-+  static final RegExp _pinFormat = RegExp(r'^\d{4,8}$');
+-+
+-+  /// Sets (or changes) the in-person PIN. Only the salted hash is persisted
+-+  /// (see PinService/AppConfig.inPersonPinHash) — the PIN itself never
+-+  /// touches disk. This is config setup, not an unlock, so it applies
+-+  /// immediately like the rest of Settings.
+-+  Future<ApiResult> setInPersonPin(String pin) async {
+-+    final digits = pin.trim();
+-+    if (!_pinFormat.hasMatch(digits)) {
+-+      return ApiResult.error('PIN must be 4-8 digits.');
+-+    }
+-+    final salt = PinService.generateSalt();
+-+    final cfg = await _storage.loadConfig();
+-+    cfg.inPersonPinHash = PinService.hashPin(digits, salt);
+-+    cfg.inPersonPinSalt = salt;
+-+    await _storage.saveConfig(cfg);
+-+    return const ApiResult(ok: true, immediate: true);
+-+  }
+-+
+-+  /// Removes the in-person PIN — after this, unlockWithPin() always fails.
+-+  Future<ApiResult> removeInPersonPin() async {
+-+    final cfg = await _storage.loadConfig();
+-+    cfg.inPersonPinHash = '';
+-+    cfg.inPersonPinSalt = '';
+-+    await _storage.saveConfig(cfg);
+-+    return const ApiResult(ok: true, immediate: true);
+-+  }
+-+
+-+  /// Unlocks [item] right away if [pin] matches the configured in-person
+-+  /// PIN, bypassing the usual email-approval request entirely — meant for
+-+  /// when the approval partner is standing right there. Because this skips
+-+  /// approval, a tamper alert is ALWAYS sent to the partner(s) the instant
+-+  /// the PIN is used successfully, so a bypass can never happen silently.
+-+  Future<ApiResult> unlockWithPin(
+-+    BlockedItem item,
+-+    String pin, {
+-+    String duration = '30',
+-+  }) async {
+-+    final cfg = await _storage.loadConfig();
+-+    if (!cfg.hasInPersonPin) {
+-+      return ApiResult.error('No in-person PIN is set up yet — add one in '
+-+          'Settings first.');
+-+    }
+-+    final hash = PinService.hashPin(pin.trim(), cfg.inPersonPinSalt);
+-+    if (hash != cfg.inPersonPinHash) {
+-+      return ApiResult.error('Incorrect PIN.');
+-+    }
+-+    await _engine.applyDirectUnlock(item, duration);
+-+    final durationDesc =
+-+        duration == 'indefinite' ? 'until re-locked' : '$duration minutes';
+-+    await NativeBridge.instance.sendTamperAlert(
+-+      'pin_unlock',
+-+      detail: 'In-person PIN used to unlock "${item.name}" '
+-+          '(${item.kind.wire}) for $durationDesc.',
+-+    );
+-+    return const ApiResult(ok: true, immediate: true);
+-+  }
+- }
+-diff --git a/lib/services/native_bridge.dart b/lib/services/native_bridge.dart
+-index c312321..9ca5e42 100644
+---- a/lib/services/native_bridge.dart
+-+++ b/lib/services/native_bridge.dart
+-@@ -106,6 +106,26 @@ class NativeBridge {
+- 
+-   Future<void> clearDebugLog() => _invoke('clearDebugLog');
+- 
+-+  // ---- Tamper alerts ----------------------------------------------------
+-+
+-+  /// Fires a tamper alert email/text immediately from Dart, over the same
+-+  /// TamperAlertMailer path the native services use for uninstall/
+-+  /// accessibility/VPN tampering. Used by the in-person PIN unlock flow,
+-+  /// which bypasses the usual email-approval pipeline and must always
+-+  /// notify the approval partner as a safety net — so this call is never
+-+  /// optional/best-effort from the caller's point of view, even though
+-+  /// (like every native call here) it fails soft if the channel errors.
+-+  Future<void> sendTamperAlert(String reason, {String? detail}) async {
+-+    try {
+-+      await _channel.invokeMethod('sendTamperAlert', {
+-+        'reason': reason,
+-+        if (detail != null) 'detail': detail,
+-+      });
+-+    } on PlatformException {
+-+      // Swallow — same as other native calls.
+-+    }
+-+  }
+-+
+-   Future<void> _invoke(String method) async {
+-     try {
+-       await _channel.invokeMethod(method);
+-diff --git a/lib/services/pin_service.dart b/lib/services/pin_service.dart
+-new file mode 100644
+-index 0000000..2fb01b8
+---- /dev/null
+-+++ b/lib/services/pin_service.dart
+-@@ -0,0 +1,30 @@
+-+/// PinService — hashing helper for the in-person PIN feature.
+-+///
+-+/// The PIN itself is never written to disk — only a salted SHA-256 hash
+-+/// (config.json's "in_person_pin_hash") plus the random salt used to compute
+-+/// it ("in_person_pin_salt"). A fresh random salt is generated every time the
+-+/// PIN is set/changed, so the same PIN never produces the same on-disk hash
+-+/// twice, and the hash can't be reversed via a precomputed table.
+-+library;
+-+
+-+import 'dart:convert';
+-+import 'dart:math';
+-+
+-+import 'package:crypto/crypto.dart';
+-+
+-+class PinService {
+-+  PinService._();
+-+
+-+  /// A random hex-encoded salt, regenerated every time the PIN is (re)set.
+-+  static String generateSalt({int bytes = 16}) {
+-+    final rand = Random.secure();
+-+    final values = List<int>.generate(bytes, (_) => rand.nextInt(256));
+-+    return values.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+-+  }
+-+
+-+  /// Salted SHA-256 hash of [pin], hex-encoded.
+-+  static String hashPin(String pin, String salt) {
+-+    final digest = sha256.convert(utf8.encode('$salt:$pin'));
+-+    return digest.toString();
+-+  }
+-+}
+-diff --git a/lib/widgets/item_card.dart b/lib/widgets/item_card.dart
+-index fbc7083..01a9790 100644
+---- a/lib/widgets/item_card.dart
+-+++ b/lib/widgets/item_card.dart
+-@@ -21,6 +21,12 @@ class ItemCard extends StatelessWidget {
+-   final VoidCallback onRequestRemove;
+-   final VoidCallback? onCountdownExpired;
+- 
+-+  /// True once an in-person PIN has been configured in Settings — shows a
+-+  /// second "unlock with PIN" button alongside the normal email-request lock
+-+  /// icon when the item is locked.
+-+  final bool hasPin;
+-+  final VoidCallback? onUnlockWithPin;
+-+
+-   const ItemCard({
+-     super.key,
+-     required this.status,
+-@@ -28,6 +34,8 @@ class ItemCard extends StatelessWidget {
+-     required this.onLockNow,
+-     required this.onRequestRemove,
+-     this.onCountdownExpired,
+-+    this.hasPin = false,
+-+    this.onUnlockWithPin,
+-   });
+- 
+-   @override
+-@@ -84,6 +92,17 @@ class ItemCard extends StatelessWidget {
+-               tooltip: 'Unlocked — lock now',
+-               onTap: onLockNow,
+-             ),
+-+          if (status.locked && hasPin && onUnlockWithPin != null) ...[
+-+            const SizedBox(width: 8),
+-+            _iconBtn(
+-+              bg: Colors.white,
+-+              border: AppColors.teal,
+-+              icon: Icons.vpn_key_outlined,
+-+              iconColor: AppColors.teal,
+-+              tooltip: 'Unlock with in-person PIN (sends a tamper alert)',
+-+              onTap: onUnlockWithPin!,
+-+            ),
+-+          ],
+-           const SizedBox(width: 8),
+-           _iconBtn(
+-             bg: Colors.white,
+-diff --git a/lib/widgets/pin_unlock_sheet.dart b/lib/widgets/pin_unlock_sheet.dart
+-new file mode 100644
+-index 0000000..4a70470
+---- /dev/null
+-+++ b/lib/widgets/pin_unlock_sheet.dart
+-@@ -0,0 +1,171 @@
+-+/// PinUnlockSheet — bottom sheet for the in-person PIN unlock flow. Lets the
+-+/// user pick a duration (same choices as UnlockDurationSheet) and enter the
+-+/// PIN, returning both to the caller so LocalApiService.unlockWithPin() can
+-+/// verify the PIN and apply the unlock immediately — no email round-trip,
+-+/// but the caller always fires a tamper alert as the safety net for that.
+-+library;
+-+
+-+import 'package:flutter/material.dart';
+-+
+-+import '../theme/app_theme.dart';
+-+
+-+class PinUnlockResult {
+-+  final String duration;
+-+  final String pin;
+-+  const PinUnlockResult({required this.duration, required this.pin});
+-+}
+-+
+-+class PinUnlockSheet extends StatefulWidget {
+-+  final String itemName;
+-+  const PinUnlockSheet({super.key, required this.itemName});
+-+
+-+  static Future<PinUnlockResult?> show(BuildContext context, String itemName) {
+-+    return showModalBottomSheet<PinUnlockResult>(
+-+      context: context,
+-+      backgroundColor: AppColors.card,
+-+      isScrollControlled: true,
+-+      shape: const RoundedRectangleBorder(
+-+        borderRadius:
+-+            BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
+-+      ),
+-+      builder: (_) => PinUnlockSheet(itemName: itemName),
+-+    );
+-+  }
+-+
+-+  @override
+-+  State<PinUnlockSheet> createState() => _PinUnlockSheetState();
+-+}
+-+
+-+class _PinUnlockSheetState extends State<PinUnlockSheet> {
+-+  final _pinController = TextEditingController();
+-+  String _duration = '30';
+-+
+-+  @override
+-+  void dispose() {
+-+    _pinController.dispose();
+-+    super.dispose();
+-+  }
+-+
+-+  void _submit() {
+-+    final pin = _pinController.text.trim();
+-+    if (pin.isEmpty) return;
+-+    Navigator.of(context)
+-+        .pop(PinUnlockResult(duration: _duration, pin: pin));
+-+  }
+-+
+-+  @override
+-+  Widget build(BuildContext context) {
+-+    return Padding(
+-+      padding:
+-+          EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+-+      child: SafeArea(
+-+        child: Padding(
+-+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+-+          child: Column(
+-+            mainAxisSize: MainAxisSize.min,
+-+            crossAxisAlignment: CrossAxisAlignment.start,
+-+            children: [
+-+              Center(
+-+                child: Container(
+-+                  width: 40,
+-+                  height: 4,
+-+                  margin: const EdgeInsets.only(bottom: 16),
+-+                  decoration: BoxDecoration(
+-+                    color: AppColors.gray200,
+-+                    borderRadius: BorderRadius.circular(999),
+-+                  ),
+-+                ),
+-+              ),
+-+              Text('Unlock with PIN — ${widget.itemName}',
+-+                  style: const TextStyle(
+-+                      fontSize: 17, fontWeight: FontWeight.w700)),
+-+              const SizedBox(height: 6),
+-+              const Text(
+-+                'For when your approval partner is right here. This skips '
+-+                'the email request and unlocks immediately — but always '
+-+                'sends them a tamper alert the moment the PIN is used.',
+-+                style: TextStyle(
+-+                    fontSize: 13, color: AppColors.gray500, height: 1.4),
+-+              ),
+-+              const SizedBox(height: 14),
+-+              _durationOption('5 minutes', '5'),
+-+              _durationOption('30 minutes', '30'),
+-+              _durationOption('1 hour', '60'),
+-+              _durationOption('Until I re-lock it', 'indefinite'),
+-+              const SizedBox(height: 10),
+-+              TextField(
+-+                controller: _pinController,
+-+                obscureText: true,
+-+                keyboardType: TextInputType.number,
+-+                autofocus: true,
+-+                onSubmitted: (_) => _submit(),
+-+                decoration: const InputDecoration(hintText: 'Enter PIN'),
+-+              ),
+-+              const SizedBox(height: 12),
+-+              Row(
+-+                children: [
+-+                  Expanded(
+-+                    child: OutlinedButton(
+-+                      style: OutlinedButton.styleFrom(
+-+                        foregroundColor: AppColors.gray500,
+-+                        side: const BorderSide(
+-+                            color: AppColors.gray200, width: 1.5),
+-+                        padding: const EdgeInsets.symmetric(vertical: 12),
+-+                      ),
+-+                      onPressed: () => Navigator.of(context).pop(),
+-+                      child: const Text('Cancel'),
+-+                    ),
+-+                  ),
+-+                  const SizedBox(width: 8),
+-+                  Expanded(
+-+                    child: FilledButton(
+-+                      onPressed: _submit,
+-+                      style: FilledButton.styleFrom(
+-+                          padding: const EdgeInsets.symmetric(vertical: 12)),
+-+                      child: const Text('Unlock'),
+-+                    ),
+-+                  ),
+-+                ],
+-+              ),
+-+            ],
+-+          ),
+-+        ),
+-+      ),
+-+    );
+-+  }
+-+
+-+  Widget _durationOption(String label, String value) {
+-+    final selected = _duration == value;
+-+    return Padding(
+-+      padding: const EdgeInsets.only(bottom: 8),
+-+      child: Material(
+-+        color:
+-+            selected ? AppColors.teal.withOpacity(0.12) : AppColors.gray100,
+-+        borderRadius: BorderRadius.circular(AppRadius.sm),
+-+        child: InkWell(
+-+          borderRadius: BorderRadius.circular(AppRadius.sm),
+-+          onTap: () => setState(() => _duration = value),
+-+          child: Container(
+-+            width: double.infinity,
+-+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+-+            child: Row(
+-+              children: [
+-+                Icon(
+-+                  selected
+-+                      ? Icons.radio_button_checked
+-+                      : Icons.radio_button_unchecked,
+-+                  size: 18,
+-+                  color: selected ? AppColors.teal : AppColors.gray500,
+-+                ),
+-+                const SizedBox(width: 10),
+-+                Text(label,
+-+                    style: const TextStyle(
+-+                        fontSize: 14.5, fontWeight: FontWeight.w600)),
+-+              ],
+-+            ),
+-+          ),
+-+        ),
+-+      ),
+-+    );
+-+  }
+-+}
+-diff --git a/pubspec.yaml b/pubspec.yaml
+-index 70a6702..f92ac60 100644
+---- a/pubspec.yaml
+-+++ b/pubspec.yaml
+-@@ -37,6 +37,10 @@ dependencies:
+-   # Opens links in the device's browser (e.g. the Gmail App Password page).
+-   url_launcher: ^6.3.1
+- 
+-+  # Salted SHA-256 hashing for the in-person PIN — only the hash is ever
+-+  # persisted to config.json, never the PIN itself.
+-+  crypto: ^3.0.3
+-+
+- dev_dependencies:
+-   flutter_test:
+-     sdk: flutter
+--- 
+-2.43.0
+-
+diff --git a/blockit-keystore-fix.patch b/blockit-keystore-fix.patch
+deleted file mode 100644
+index 5ce409f..0000000
+--- a/blockit-keystore-fix.patch
++++ /dev/null
+@@ -1,155 +0,0 @@
+-From 9046e49f252c6ce79fb73a2ce396be7cbd41a2f2 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Tue, 11 Aug 2026 01:44:09 +0000
+-Subject: [PATCH] Add a stable release-signing keystore so future updates
+- install in place
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-Every previous build was signed with a throwaway debug key CI generated
+-fresh each run, so each new APK's signature differed from whatever was
+-already installed and Android refused to update ("package conflicts with
+-an existing package"). This adds a committed keystore + key.properties and
+-wires the release build type to sign with it consistently — one more
+-uninstall/reinstall is needed to get onto this key, but every build after
+-this one will update in place.
+----
+- android/app/blockit-release.keystore | Bin 0 -> 2730 bytes
+- android/app/build.gradle             |  37 ++++++++++++++++++++++++---
+- android/key.properties               |   4 +++
+- 3 files changed, 38 insertions(+), 3 deletions(-)
+- create mode 100644 android/app/blockit-release.keystore
+- create mode 100644 android/key.properties
+-
+-diff --git a/android/app/blockit-release.keystore b/android/app/blockit-release.keystore
+-new file mode 100644
+-index 0000000000000000000000000000000000000000..3a0a86200f6a58294e2737620325e8be7a7814e4
+-GIT binary patch
+-literal 2730
+-zcma);S5y-U5{8qIgq8?M=z??+DG9wR5TuKQUZO}9rHFtuDG5>)Q7|AbY5*mMUP9Br
+-zB_Ifb5PBDsB8g%Y=_0K6>^=9MecFAPGiUyP{(1b)An{zKARrqO&vhQkshDb!x(x@i
+-z1BrMpV=$h}@VBgs#6xQS%Yqbv@sP*A<$~WufO7wpf^h*sL_FloZ_xnh|91icN4g<(
+-z{uyD&Q(#1>_u>eWKcc?Ngm!a}=cZ+bYWq3}bb=QIltjXy9RIlp;)DQ@;!sYnR12UV
+-z8yKhv<}GejfYCpSRmK|jF-0mgn!tE4T|xxZTj##5w565Ka|b&P5gkA=eKXb<DVJnm
+-zOmC5)6yEx+iL2UHgSepBNJ8KBPMCC5o~qMzjf%_cqT3DJ=V&*NZn4qh;`~Kg$iS=I
+-z$YJMF=g=kG+HKikPI9QVZ?4Ry<%~O3gPM13PM(BX5N*44@RFm!Y>}8)!S^*Gu9UHe
+-z#NvXB`lU^qbfW6?HcC=P?C1=5?LJSL#l8kdmjr`w|J$l@@H3G&i<Sd!jdC#!;Y@1U
+-z%j6=8irH4A5FkJ@%O8Dh{6ol|&FK20P2@dvl0e@tLcaf<MgOBloEyVrz0GsfY@VsM
+-zu+~GPwW-m|p!C`9-tVUwgd3699JiO+5qPD!ybrkpfaWhHFj$kS)wFOg3)@IoqUQ3C
+-zyTaebw=d^D366&vvg`@EA!aF3{L)FjQ;inlQ)PFSkGae}=d(3L(>*1xK#6)8c7o>N
+-zg**<4PPrjwib2j-L1zZ0-P<K<pXn)k4cgX;X&K3V_3YAEAwRs3sdAX2gW<oMgnrc|
+-zds<(bU(k#m5TUggjjD2eEgrro>S2;rLKhJFw(!KUiD~!AP--J&_uZD~rfyH^u-wN$
+-z^%G+eI>iaUW(14d!o05wb}`*==Iz6q9g-@Y6*P5;u1&G<sIl+J(uc51`0~*!q-iP*
+-z@gczrQ0SV8*brlSM2QkUJjHR4(L3=UelXzrtv+?a82S0CqphS&wZTYH`+~F?;6x!w
+-zzfpmUY{BcddW*$L$`&geU2(<L$V}x`MCGrmX9Tx#BM*3TWL_wu#X}k&hVk0pqp8l9
+-zn>ZH4R45G^4Nmc7oR|zI?7;XjkmD|GJ4{M91_~&0bY~h{?bTP&x^rb;(L%I^^shUA
+-zub&wi!Z!A+XRf(p*VO&jjV8DGjm87D^mzcJRts7nPOr^K)bmD*jB*6K(7Nuod5Ykx
+-zSrJShnPCM`*KDsJx}?B+;FOs2rB34c4@Sj8KvyW$2HlA!O)nX7q|yh6_$lLaUpCs6
+-z>d7O)_pf*th*M-tKOaJ=3-3A`D!4D}W&&wNOd&SI&a;~XxhKuS*NEN%9go9;*~!J4
+-zwl<NDE(UQ-6*>9SBNu}B<nQ-BCA<o$K9bU#aMn~CVE&@fwqw>nO=at%LyVi}7-mAX
+-z$yKkZxET@-q%oGW1EBC530d@Wg70EYU*)U4-jnu^<~T2y>>pl4X6FV7h!vUp++M&N
+-zTY&7vfvvCLdlFf^5=}&}y8bhdJ_65YhWh}M*;{s|SnYNKvZJ>)u;^K%QLK1w_BK%N
+-zMEZ};=UGqZ$jG3Ct}@jp-1kQ<ADmC{Yqg%;%M6ltEjk%U_GrP#4+XK&%0{B54c453
+-zm>q$Tn3W78jqo}ZkByZxR!kN(;Em&{qJ6jy3<`gdG2iVNh55-lIK@!LDRlYT^aPy>
+-zHqN{9=yuNPtvFWSY(bWJ@2t$dOy6kII-d&%(gIWBMu-vo=@Uvg9(FfAa#t4Kpr`b)
+-zNXex7SksB?jI7v+dNVAL54uN{1s>VT$Boy7jsF6UD6=jd)a1Wc;ZQlNUGYnKgR}bV
+-z{(Bvg>%D8l6bEYsy=H{vsinovY-RENjc;1x{f`;?R#i+C&AYFARGLf3ewls2drXUN
+-zg|0%G{0Y6kpvs9r@k$&4cmsj}p#UGiRX`vh0x9*6Er3FRk2(eh`$?j-b+j~4YMQ#5
+-zNDUn%9*p~Yi5*JBgRlRVLO?*k?-uZn1N>j0h7YDS<Zy}l(U(l-O}lIzDbhPJ{|~6s
+-zE;8g<o*BXzEN^&@^=3&Dp6y$I&3;Laz<E;v*00>XGC1(K_-vuuZSGpg5uj(+Vi=b~
+-z>l)?B`)%Kh0}or22m;$8#m$0oXLr4Gt-&vdMs*3da*&7qz#2IUOYE`@>J9~FTRV$G
+-z&vBfkB*Y$)z^_R!cfn!VT0^sXDK|*T(le2wtLEmSODEW-ori0E3#GJ%zk3$eo;2ut
+-zyTj#xezP_4oP<kmfRt{F<R`|A_RfyD*<sdAs<jplFkv>_X<gC9v%XfQy-uOE*PaHA
+-z-s&=jMwT4ETu~q(HRCrcpJ-=9GZaDHSdOqMM{WP?yX^Am4}W&vx?tpwD6uk$e{E;B
+-z$p(Xp{CejQ&-6P6RK6-qR{Lp-!qTVK-aRs~oN*C}*5<Rz9(MD><0gA444EoAG74}^
+-z>_?VQ%LA4!-m8=)!9O-|KmPGpa>D7cPW9o+G6EivO<A$8G%31uhVo$X_-c&Ko%TZd
+-zvr?#op~6l5!XEyqU#Hq%`{06jIC%=(%P8cXpw^3-@jArw!aUikza|vcGHc#^a<P6^
+-z2e@!ptcy!CXlSfRd*Cubzu>sS6SWk7&%sK~r+vjKK(hG(n-NYV8y%!3e@5v8Xvlsd
+-zCITlh=~2?H-lKUzYOH5d>t=0vf&WKOx~%*m1`?b4RYaIu%sk&f;2zIQTXq$>=wZ?_
+-zqEY2_&IjaE!G6P-s7mX7A>TbMba&~U?BrIi4Kenk$`d+C_f;RxwpmZC>&!u{pM}*6
+-zUJMQEFr`T%NSfWBUz}X=t=hC&&j6&SRwJe*T{`Zj)~Xb%VC#!I0(*Mu&;3YO+WmZ_
+-z!)cUi<@a`-*m_=h_2@?TOP&om%JuZ^p6LRJ#M;H$Vgy0&<SqeRb}%$(<!fy@D2H=8
+-z`}%5D9i@E0oBdOBs4*=ma&@tWeY=T>_0g;wb?ul3&n~@mscwrI6%4!-CFP@8b7{)5
+-zV-cbTqHwVER@J?$WLm5n-oIEhemEaDPN@(u=n3fT^r7l*lyn>u56!1eVll0T=)7ee
+-z1#JI=Ik6NWm`(nhu~j~RNQq*`&`%rXD>Locmm@qFCQtJf8zO97cTtA1bJvpda{2C3
+-zQ=m$luF;lrqqK1PmEOp=Zs0G@lWz8z)AvQkuWb$mi?^~8(EB%nQV6|~pEz#EkK8ya
+-zVccj%yL(o~P9fN2ur!Y78Kcyo1$LV6PA(gK{DgO?!T68Qr+!Y12#@JoMrmbcMt)!5
+-zJ2|Kv=e6tM)bOM<e9XC68!myUe47(*DLC)&4zf1A<XmX{K6R3LIW|$w3{y6st*>Ym
+-zQqJFE%U)T&4Z|&8v3W#XS~V9!3N|EGS<g+V3(nB?vIZiy3+g*UVvx2-6cYaT{{{j=
+-z0AR_39->nS3Qp#F)Y4KBZP9#H-s{l%0d#udYst_mwWbh^kPY?Me&o90C$g@`@I1%L
+-Md$N4e`A_8h8>blR(f|Me
+-
+-literal 0
+-HcmV?d00001
+-
+-diff --git a/android/app/build.gradle b/android/app/build.gradle
+-index 5c7f710..143f91f 100644
+---- a/android/app/build.gradle
+-+++ b/android/app/build.gradle
+-@@ -23,6 +23,23 @@ if (flutterVersionName == null) {
+-     flutterVersionName = "1.0"
+- }
+- 
+-+// A STABLE release-signing key, committed alongside the app, so every build —
+-+// whether from GitHub Actions or a local machine — produces an APK signed the
+-+// same way. Without this, each CI run got its own throw-away debug keystore
+-+// (Gradle auto-generates one when none exists), so every new build's
+-+// signature differed from whatever was already installed and Android refused
+-+// to install over it ("package conflicts with an existing package"). This
+-+// keystore is deliberately checked into the repo rather than kept as a CI
+-+// secret, since the whole point of this project's GitHub Actions workflow is
+-+// to build without any secret-management step.
+-+def keystoreProperties = new Properties()
+-+def keystorePropertiesFile = rootProject.file("key.properties")
+-+if (keystorePropertiesFile.exists()) {
+-+    keystorePropertiesFile.withReader("UTF-8") { reader ->
+-+        keystoreProperties.load(reader)
+-+    }
+-+}
+-+
+- android {
+-     namespace = "com.blockit.mobile"
+-     compileSdk = 36
+-@@ -58,11 +75,25 @@ android {
+-         }
+-     }
+- 
+-+    signingConfigs {
+-+        release {
+-+            if (keystorePropertiesFile.exists()) {
+-+                keyAlias = keystoreProperties["keyAlias"]
+-+                keyPassword = keystoreProperties["keyPassword"]
+-+                storeFile = file(keystoreProperties["storeFile"])
+-+                storePassword = keystoreProperties["storePassword"]
+-+            }
+-+        }
+-+    }
+-+
+-     buildTypes {
+-         release {
+--            // Debug signing so `flutter run --release` works out of the box;
+--            // replace with a real keystore before shipping.
+--            signingConfig = signingConfigs.debug
+-+            // Stable signing key (see key.properties/blockit-release.keystore)
+-+            // so updates install in place instead of colliding with whatever
+-+            // signature the previous CI-built APK happened to get.
+-+            signingConfig = keystorePropertiesFile.exists()
+-+                ? signingConfigs.release
+-+                : signingConfigs.debug
+-         }
+-     }
+- }
+-diff --git a/android/key.properties b/android/key.properties
+-new file mode 100644
+-index 0000000..36ce1d2
+---- /dev/null
+-+++ b/android/key.properties
+-@@ -0,0 +1,4 @@
+-+storePassword=blockit123secure
+-+keyPassword=blockit123secure
+-+keyAlias=blockit
+-+storeFile=blockit-release.keystore
+--- 
+-2.43.0
+-
+diff --git a/blockit-kotlin-2.2.20.patch b/blockit-kotlin-2.2.20.patch
+deleted file mode 100644
+index de8a6cd..0000000
+--- a/blockit-kotlin-2.2.20.patch
++++ /dev/null
+@@ -1,35 +0,0 @@
+-From 5e57044f75101372f29a5ec165a62a72593f4399 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Fri, 14 Aug 2026 03:11:58 +0000
+-Subject: [PATCH] Bump Kotlin to 2.2.20 for Flutter 3.47 compatibility
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-CI is now on Flutter stable 3.47.0, which hard-requires Kotlin >= 2.2.20
+-(we were on 2.0.0) — this was the actual build failure. Gradle 8.14.2
+-and AGP 8.11.1 only produced 'will soon be dropped' warnings this time,
+-not failures, so left as-is for now; a future Flutter release will
+-likely require bumping those too (Gradle >= 9.1.0, AGP >= 9.0.1), which
+-is a bigger jump (AGP 9 changes the Gradle DSL) worth doing deliberately
+-rather than reactively.
+----
+- android/settings.gradle | 2 +-
+- 1 file changed, 1 insertion(+), 1 deletion(-)
+-
+-diff --git a/android/settings.gradle b/android/settings.gradle
+-index 5818650..aefe60b 100644
+---- a/android/settings.gradle
+-+++ b/android/settings.gradle
+-@@ -20,7 +20,7 @@ pluginManagement {
+- plugins {
+-     id "dev.flutter.flutter-plugin-loader" version "1.0.0"
+-     id "com.android.application" version "8.11.1" apply false
+--    id "org.jetbrains.kotlin.android" version "2.0.0" apply false
+-+    id "org.jetbrains.kotlin.android" version "2.2.20" apply false
+- }
+- 
+- include ":app"
+--- 
+-2.43.0
+-
+diff --git a/blockit-pin-in-unlock-and-email-buttons.patch b/blockit-pin-in-unlock-and-email-buttons.patch
+deleted file mode 100644
+index 52d9c66..0000000
+--- a/blockit-pin-in-unlock-and-email-buttons.patch
++++ /dev/null
+@@ -1,251 +0,0 @@
+-From 944b5a27ed4be479a4e67d2e2054fd66bd9e7884 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Thu, 13 Aug 2026 00:58:07 +0000
+-Subject: [PATCH] Offer in-person PIN from the unlock-request sheet; add
+- Approve/Deny email buttons
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-The unlock duration sheet now shows a 'Use in-person PIN instead' option
+-(when a PIN is configured) alongside the usual duration choices, so the
+-in-person PIN is reachable from the same place as a normal unlock request.
+-
+-Approval emails now include HTML Approve/Deny buttons as mailto: links
+-that pre-fill 'APPROVE [ref:N]' / 'DENY [ref:N]' — the partner taps a
+-button and hits Send instead of typing a reply. There's no hosted
+-backend here (same architecture as the Windows app), so a true
+-zero-tap button isn't possible; this is the closest equivalent. Falls
+-back to the existing plain-text reply instructions for clients that
+-don't render HTML.
+----
+- lib/screens/home_screen.dart           |  8 ++-
+- lib/services/email_service.dart        | 62 +++++++++++++++++++++--
+- lib/widgets/unlock_duration_sheet.dart | 69 ++++++++++++++++++++++++--
+- 3 files changed, 128 insertions(+), 11 deletions(-)
+-
+-diff --git a/lib/screens/home_screen.dart b/lib/screens/home_screen.dart
+-index b7ee851..662c10d 100644
+---- a/lib/screens/home_screen.dart
+-+++ b/lib/screens/home_screen.dart
+-@@ -96,9 +96,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+-   }
+- 
+-   Future<void> _requestUnlock(ItemStatus s) async {
+--    final duration =
+--        await UnlockDurationSheet.show(context, s.item.name);
+-+    final duration = await UnlockDurationSheet.show(context, s.item.name,
+-+        hasPin: _hasPin);
+-     if (duration == null) return;
+-+    if (duration == kUsePinSentinel) {
+-+      await _unlockWithPin(s);
+-+      return;
+-+    }
+-     final res = await _api.requestUnlock(s.item, duration);
+-     if (res.ok) {
+-       _confirm('Unlock request #${res.requestId} sent for "${s.item.name}"');
+-diff --git a/lib/services/email_service.dart b/lib/services/email_service.dart
+-index 4e4b084..28f7bd9 100644
+---- a/lib/services/email_service.dart
+-+++ b/lib/services/email_service.dart
+-@@ -20,6 +20,10 @@
+- ///  * Every reply's From address (lowercased) is returned, because partner_add
+- ///    (only approver_emails[0] may approve) and partner_invite (only the
+- ///    invitee may accept) are authorization-gated on sender identity.
+-+///  * The HTML part renders Approve/Deny buttons as mailto: links that
+-+///    pre-fill "APPROVE [ref:N]" / "DENY [ref:N]" — the approver taps a
+-+///    button, then Send, rather than typing a reply. See sendApprovalEmail()
+-+///    for why this can't be a true one-tap action without a hosted backend.
+- library;
+- 
+- import 'package:enough_mail/enough_mail.dart';
+-@@ -107,10 +111,18 @@ class EmailService {
+-   /// just that list (used for partner_add/remove/invite, which only one
+-   /// specific person may act on); otherwise sends to every approval partner.
+-   ///
+--  /// Note: unlike the Windows app we do NOT render mailto: Approve/Deny buttons
+--  /// (they're unreliable on Android) — the partner replies from any mail client
+--  /// with "APPROVE [ref:N]" / "DENY [ref:N]", or a genuine Reply of just
+--  /// "APPROVE"/"DENY". The [ref:<id>] tag is embedded plainly in the body.
+-+  /// Includes big Approve/Deny "buttons" in the HTML part, each a mailto:
+-+  /// link that pre-fills a reply with just "APPROVE [ref:N]" / "DENY [ref:N]"
+-+  /// — so the partner taps a button, then Send, instead of typing a reply
+-+  /// from scratch. This can't be a true one-tap action: there's no backend
+-+  /// server here (everything is on-device SMTP/IMAP, like the Windows app),
+-+  /// so nothing can receive a button click directly — the partner's mail app
+-+  /// still has to actually send the pre-filled reply for it to be seen. The
+-+  /// [ref:<id>] tag is what makes that pre-filled reply matchable even when
+-+  /// (as is normal for a mailto-composed message) it carries no In-Reply-To
+-+  /// threading headers — see fetchApprovalReplies()'s two match paths. The
+-+  /// plain-text part keeps the original type-APPROVE/DENY instructions as a
+-+  /// fallback for mail clients that don't render HTML.
+-   Future<SentApproval> sendApprovalEmail(
+-     AppConfig cfg,
+-     int reqId,
+-@@ -131,11 +143,35 @@ class EmailService {
+-         'If your reply does not thread properly, include this tag so BlockIT '
+-         'can match it: $refTag';
+- 
+-+    final approveUri = _replyMailto(cfg.gmailAddress, 'APPROVE $refTag');
+-+    final denyUri = _replyMailto(cfg.gmailAddress, 'DENY $refTag');
+-+    final html = '''
+-+<div style="font-family: -apple-system, Roboto, Arial, sans-serif; font-size: 15px; color: #111827; line-height: 1.5;">
+-+  <p>${_escapeHtml(description)}</p>
+-+  <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 20px 0;">
+-+    <tr>
+-+      <td style="padding-right: 10px;">
+-+        <a href="$approveUri" style="display: inline-block; background: #16A34A; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Approve</a>
+-+      </td>
+-+      <td>
+-+        <a href="$denyUri" style="display: inline-block; background: #DC2626; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Deny</a>
+-+      </td>
+-+    </tr>
+-+  </table>
+-+  <p style="color: #6B7280; font-size: 13px;">
+-+    Tapping a button opens a reply pre-filled with APPROVE or DENY — you
+-+    still need to hit Send in your mail app. You can also just reply to this
+-+    email yourself with the word APPROVE or DENY.
+-+  </p>
+-+</div>
+-+''';
+-+
+-     final message = Message()
+-       ..from = Address(cfg.gmailAddress)
+-       ..recipients.addAll(to)
+-       ..subject = kApprovalSubject
+-       ..text = body
+-+      ..html = html
+-       // mailer lets us pin a Message-ID via a custom header so the value we
+-       // store matches what the recipient's client threads against.
+-       ..headers['Message-ID'] = messageId;
+-@@ -144,6 +180,24 @@ class EmailService {
+-     return SentApproval(messageId);
+-   }
+- 
+-+  /// A mailto: URI that opens a new message addressed back to [gmailAddress]
+-+  /// with the approval subject and [prefilledBody] already filled in — the
+-+  /// "button" behind the Approve/Deny links.
+-+  Uri _replyMailto(String gmailAddress, String prefilledBody) => Uri(
+-+        scheme: 'mailto',
+-+        path: gmailAddress,
+-+        queryParameters: {
+-+          'subject': 'Re: $kApprovalSubject',
+-+          'body': prefilledBody,
+-+        },
+-+      );
+-+
+-+  String _escapeHtml(String s) => s
+-+      .replaceAll('&', '&amp;')
+-+      .replaceAll('<', '&lt;')
+-+      .replaceAll('>', '&gt;')
+-+      .replaceAll('"', '&quot;');
+-+
+-   // ---- IMAP poll ------------------------------------------------------------
+- 
+-   /// Fetches unread approval replies from any current partner and marks them
+-diff --git a/lib/widgets/unlock_duration_sheet.dart b/lib/widgets/unlock_duration_sheet.dart
+-index 21799a4..a98a452 100644
+---- a/lib/widgets/unlock_duration_sheet.dart
+-+++ b/lib/widgets/unlock_duration_sheet.dart
+-@@ -2,18 +2,38 @@
+- /// equivalent of the web dashboard's #unlockModal (5 min / 30 min / 1 hour /
+- /// until re-locked). Returns the chosen duration as one of "5" / "30" / "60" /
+- /// "indefinite" (the exact wire values dashboard_server's VALID_DURATIONS
+--/// accepts), or null if cancelled.
+-+/// accepts), the sentinel [kUsePinSentinel] if the user picked "Use in-person
+-+/// PIN instead", or null if cancelled.
+- library;
+- 
+- import 'package:flutter/material.dart';
+- 
+- import '../theme/app_theme.dart';
+- 
+-+/// Returned by [UnlockDurationSheet.show] when the user chose the in-person
+-+/// PIN path instead of an email request. Not a valid duration value itself —
+-+/// the caller (HomeScreen._requestUnlock) checks for it before treating the
+-+/// result as a duration.
+-+const String kUsePinSentinel = 'use_pin';
+-+
+- class UnlockDurationSheet extends StatelessWidget {
+-   final String itemName;
+--  const UnlockDurationSheet({super.key, required this.itemName});
+- 
+--  static Future<String?> show(BuildContext context, String itemName) {
+-+  /// Whether an in-person PIN is configured — shows the "Use in-person PIN
+-+  /// instead" option only when true, since there's nothing to use otherwise.
+-+  final bool hasPin;
+-+
+-+  const UnlockDurationSheet({
+-+    super.key,
+-+    required this.itemName,
+-+    this.hasPin = false,
+-+  });
+-+
+-+  static Future<String?> show(
+-+    BuildContext context,
+-+    String itemName, {
+-+    bool hasPin = false,
+-+  }) {
+-     return showModalBottomSheet<String>(
+-       context: context,
+-       backgroundColor: AppColors.card,
+-@@ -21,7 +41,7 @@ class UnlockDurationSheet extends StatelessWidget {
+-         borderRadius:
+-             BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
+-       ),
+--      builder: (_) => UnlockDurationSheet(itemName: itemName),
+-+      builder: (_) => UnlockDurationSheet(itemName: itemName, hasPin: hasPin),
+-     );
+-   }
+- 
+-@@ -59,7 +79,46 @@ class UnlockDurationSheet extends StatelessWidget {
+-             _option(context, '30 minutes', '30'),
+-             _option(context, '1 hour', '60'),
+-             _option(context, 'Until I re-lock it', 'indefinite'),
+--            const SizedBox(height: 6),
+-+            if (hasPin) ...[
+-+              const SizedBox(height: 6),
+-+              const Padding(
+-+                padding: EdgeInsets.symmetric(vertical: 4),
+-+                child: Row(
+-+                  children: [
+-+                    Expanded(child: Divider(color: AppColors.gray200)),
+-+                    Padding(
+-+                      padding: EdgeInsets.symmetric(horizontal: 8),
+-+                      child: Text('or',
+-+                          style: TextStyle(
+-+                              fontSize: 12, color: AppColors.gray500)),
+-+                    ),
+-+                    Expanded(child: Divider(color: AppColors.gray200)),
+-+                  ],
+-+                ),
+-+              ),
+-+              const SizedBox(height: 6),
+-+              SizedBox(
+-+                width: double.infinity,
+-+                child: OutlinedButton.icon(
+-+                  onPressed: () =>
+-+                      Navigator.of(context).pop(kUsePinSentinel),
+-+                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
+-+                  label: const Text('Use in-person PIN instead'),
+-+                  style: OutlinedButton.styleFrom(
+-+                    foregroundColor: AppColors.teal,
+-+                    side: const BorderSide(color: AppColors.teal, width: 1.5),
+-+                    padding: const EdgeInsets.symmetric(vertical: 12),
+-+                  ),
+-+                ),
+-+              ),
+-+              const SizedBox(height: 6),
+-+              const Text(
+-+                'Skips the email request and unlocks immediately — but '
+-+                'always sends your approval partner a tamper alert.',
+-+                style: TextStyle(fontSize: 11.5, color: AppColors.gray500),
+-+              ),
+-+            ],
+-+            const SizedBox(height: 10),
+-             SizedBox(
+-               width: double.infinity,
+-               child: OutlinedButton(
+--- 
+-2.43.0
+-
+diff --git a/blockit-real-bug-fix.patch b/blockit-real-bug-fix.patch
+deleted file mode 100644
+index d427d8d..0000000
+--- a/blockit-real-bug-fix.patch
++++ /dev/null
+@@ -1,60 +0,0 @@
+-From c68683f3abc5925f39badd3b9b07aaccd328bbda Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Tue, 11 Aug 2026 02:41:50 +0000
+-Subject: [PATCH] Fix the actual blocking bug: wrong getDir() name creates a
+- different folder
+-MIME-Version: 1.0
+-Content-Type: text/plain; charset=UTF-8
+-Content-Transfer-Encoding: 8bit
+-
+-context.getDir(name, mode) auto-prefixes the folder it creates with "app_" —
+-so getDir("app_flutter", ...) was reading/writing "app_app_flutter", NOT
+-the "app_flutter" folder Dart's path_provider actually writes to (which
+-comes from Flutter engine's PathUtils.getDataDirectory() calling
+-getDir("flutter", ...) internally). The native accessibility/VPN services
+-have been reading an empty, permanently-out-of-sync directory this whole
+-time — confirmed directly from the new debug log, which showed
+-lockedCount=0 on every single event despite items being on the blocklist
+-in the app UI. Fixed by passing "flutter" instead of "app_flutter".
+----
+- .../main/kotlin/com/blockit/mobile/JsonState.kt | 17 +++++++++++++----
+- 1 file changed, 13 insertions(+), 4 deletions(-)
+-
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt b/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-index b4bab7a..6de7753 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/JsonState.kt
+-@@ -13,9 +13,18 @@ import java.time.format.DateTimeFormatter
+-  * being alive, so they read these files directly rather than round-tripping
+-  * over a MethodChannel.
+-  *
+-- * The directory here — context.getDir("app_flutter", MODE_PRIVATE) — is exactly
+-- * what path_provider's getApplicationDocumentsDirectory() returns on Android, so
+-- * both sides resolve the identical files.
+-+ * The directory here — context.getDir("flutter", MODE_PRIVATE) — is exactly
+-+ * what path_provider's getApplicationDocumentsDirectory() returns on Android
+-+ * (Flutter engine's PathUtils.getDataDirectory() calls getDir("flutter", ...)
+-+ * internally), so both sides resolve the identical files.
+-+ *
+-+ * IMPORTANT: Android's Context.getDir(name, mode) auto-prefixes the folder it
+-+ * creates with "app_" — getDir("flutter", ...) is what actually produces the
+-+ * on-disk folder named "app_flutter". Passing "app_flutter" as the name (as
+-+ * this used to) makes Android create/read "app_app_flutter" instead — a
+-+ * silently different, permanently-empty directory. That mismatch was the
+-+ * root cause of app/site blocking (and tamper alerts) never firing: this
+-+ * native side was reading a directory Dart never wrote to.
+-  *
+-  * Ports blocker_common.item_key() and is_item_unlocked() so the lock decision
+-  * matches the Dart/Python logic byte-for-byte.
+-@@ -23,7 +32,7 @@ import java.time.format.DateTimeFormatter
+- object JsonState {
+- 
+-     private fun dataDir(context: Context): File =
+--        context.getDir("app_flutter", Context.MODE_PRIVATE)
+-+        context.getDir("flutter", Context.MODE_PRIVATE)
+- 
+-     private fun readJson(context: Context, name: String): JSONObject {
+-         val f = File(dataDir(context), name)
+--- 
+-2.43.0
+-
+diff --git a/tamper-mailer-fix.patch b/tamper-mailer-fix.patch
+deleted file mode 100644
+index ad5b660..0000000
+--- a/tamper-mailer-fix.patch
++++ /dev/null
+@@ -1,353 +0,0 @@
+-From 59f2975c4e9aca67459c343968cde683a2ee401f Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Fri, 7 Aug 2026 15:34:19 +0000
+-Subject: [PATCH 1/2] Make the Gmail App Password link tappable in Settings
+-
+----
+- android/app/src/main/AndroidManifest.xml |  5 +++
+- lib/screens/settings_screen.dart         | 40 +++++++++++++++++++++---
+- pubspec.yaml                             |  3 ++
+- 3 files changed, 43 insertions(+), 5 deletions(-)
+-
+-diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+-index f93fcdf..0589c11 100644
+---- a/android/app/src/main/AndroidManifest.xml
+-+++ b/android/app/src/main/AndroidManifest.xml
+-@@ -118,5 +118,10 @@
+-             <action android:name="android.intent.action.MAIN" />
+-             <category android:name="android.intent.category.LAUNCHER" />
+-         </intent>
+-+        <!-- Lets url_launcher open the Gmail App Password page in a browser. -->
+-+        <intent>
+-+            <action android:name="android.intent.action.VIEW" />
+-+            <data android:scheme="https" />
+-+        </intent>
+-     </queries>
+- </manifest>
+-diff --git a/lib/screens/settings_screen.dart b/lib/screens/settings_screen.dart
+-index 34b2f4f..e414ab7 100644
+---- a/lib/screens/settings_screen.dart
+-+++ b/lib/screens/settings_screen.dart
+-@@ -9,7 +9,9 @@
+- ///   * A close (X) affordance (the AppBar back button here).
+- library;
+- 
+-+import 'package:flutter/gestures.dart';
+- import 'package:flutter/material.dart';
+-+import 'package:url_launcher/url_launcher.dart';
+- 
+- import '../models/pending_request.dart';
+- import '../services/local_api_service.dart';
+-@@ -29,6 +31,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-   final _passwordController = TextEditingController();
+-   final _partnerController = TextEditingController();
+-   final _smsGatewayController = TextEditingController();
+-+  late final TapGestureRecognizer _appPasswordsLinkRecognizer =
+-+      TapGestureRecognizer()..onTap = _openAppPasswordsPage;
+- 
+-   bool _gmailOpen = false;
+-   bool _obscurePassword = true;
+-@@ -77,9 +81,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-     _passwordController.dispose();
+-     _partnerController.dispose();
+-     _smsGatewayController.dispose();
+-+    _appPasswordsLinkRecognizer.dispose();
+-     super.dispose();
+-   }
+- 
+-+  Future<void> _openAppPasswordsPage() async {
+-+    final uri = Uri.parse('https://myaccount.google.com/apppasswords');
+-+    try {
+-+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+-+    } catch (_) {
+-+      _toast('Could not open the link — visit '
+-+          'myaccount.google.com/apppasswords in your browser.',
+-+          error: true);
+-+    }
+-+  }
+-+
+-   void _toast(String msg, {bool error = false}) {
+-     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+-       content: Text(msg),
+-@@ -227,11 +243,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
+-             ),
+-           ),
+-           const SizedBox(height: 8),
+--          const Text(
+--            'Not your normal Gmail password — generate one at '
+--            'myaccount.google.com/apppasswords (needs 2-Step Verification on '
+--            'first).',
+--            style: TextStyle(fontSize: 12, color: AppColors.gray500),
+-+          RichText(
+-+            text: TextSpan(
+-+              style: const TextStyle(fontSize: 12, color: AppColors.gray500),
+-+              children: [
+-+                const TextSpan(
+-+                    text: 'Not your normal Gmail password — generate one '
+-+                        'at '),
+-+                TextSpan(
+-+                  text: 'myaccount.google.com/apppasswords',
+-+                  style: const TextStyle(
+-+                      color: AppColors.teal,
+-+                      decoration: TextDecoration.underline,
+-+                      fontWeight: FontWeight.w600),
+-+                  recognizer: _appPasswordsLinkRecognizer,
+-+                ),
+-+                const TextSpan(
+-+                    text: ' (needs 2-Step Verification on first).'),
+-+              ],
+-+            ),
+-           ),
+-           if (_error != null) ...[
+-             const SizedBox(height: 8),
+-diff --git a/pubspec.yaml b/pubspec.yaml
+-index a44d007..70a6702 100644
+---- a/pubspec.yaml
+-+++ b/pubspec.yaml
+-@@ -34,6 +34,9 @@ dependencies:
+- 
+-   cupertino_icons: ^1.0.8
+- 
+-+  # Opens links in the device's browser (e.g. the Gmail App Password page).
+-+  url_launcher: ^6.3.1
+-+
+- dev_dependencies:
+-   flutter_test:
+-     sdk: flutter
+--- 
+-2.43.0
+-
+-
+-From f296c3e008261102dc8453bcb6113c265dbf6b78 Mon Sep 17 00:00:00 2001
+-From: Jared Massie <you@example.com>
+-Date: Fri, 7 Aug 2026 17:47:00 +0000
+-Subject: [PATCH 2/2] Fix silent tamper-alert send failures: reliable TLS
+- handshake, per-step SMTP response checking, and a local result notification
+-
+----
+- .../com/blockit/mobile/TamperAlertMailer.kt   | 153 ++++++++++++++----
+- 1 file changed, 119 insertions(+), 34 deletions(-)
+-
+-diff --git a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-index b193ba2..4320463 100644
+---- a/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-+++ b/android/app/src/main/kotlin/com/blockit/mobile/TamperAlertMailer.kt
+-@@ -1,12 +1,19 @@
+- package com.blockit.mobile
+- 
+-+import android.app.Notification
+-+import android.app.NotificationChannel
+-+import android.app.NotificationManager
+- import android.content.Context
+-+import android.os.Build
+- import android.util.Base64
+- import android.util.Log
+- import java.io.BufferedReader
+-+import java.io.IOException
+- import java.io.InputStreamReader
+- import java.io.PrintWriter
+- import java.net.InetSocketAddress
+-+import java.net.Socket
+-+import javax.net.ssl.SSLSocket
+- import javax.net.ssl.SSLSocketFactory
+- 
+- /**
+-@@ -33,6 +40,8 @@ object TamperAlertMailer {
+-     private const val SMTP_HOST = "smtp.gmail.com"
+-     private const val SMTP_PORT = 465
+-     private const val COOLDOWN_MS = 60_000L // don't spam if a screen re-fires
+-+    private const val RESULT_CHANNEL_ID = "blockit_tamper_alert_result"
+-+    private const val RESULT_NOTIFICATION_ID = 1003
+- 
+-     private val lastSentAt = HashMap<String, Long>()
+- 
+-@@ -41,6 +50,11 @@ object TamperAlertMailer {
+-      * must never run on the main/event thread) and returns immediately.
+-      * [reason] is a short machine key (e.g. "accessibility_disabled") used
+-      * both for the cooldown bucket and to pick the human-readable message.
+-+     *
+-+     * Posts a plain (non-ongoing) notification with the outcome — success or
+-+     * the specific failure — so a failure is never silent. There's no other
+-+     * place to surface this: the moment this fires is often exactly when the
+-+     * Flutter UI isn't on screen to show an in-app error.
+-      */
+-     fun sendAlert(context: Context, reason: String) {
+-         val now = System.currentTimeMillis()
+-@@ -48,15 +62,25 @@ object TamperAlertMailer {
+-         if (now - last < COOLDOWN_MS) return
+-         lastSentAt[reason] = now
+- 
+--        // Snapshot everything we need from disk on the calling thread — the
+--        // Context reference itself shouldn't be captured across threads any
+--        // longer than necessary.
+--        val cfg = readConfig(context) ?: return
+-+        val appContext = context.applicationContext
+-+        val cfg = readConfig(appContext)
+-+        if (cfg == null) {
+-+            postResultNotification(
+-+                appContext, reason, success = false,
+-+                detail = "No Gmail account / approver configured yet.",
+-+            )
+-+            return
+-+        }
+-         Thread {
+-             try {
+-                 send(cfg, reason)
+-+                postResultNotification(appContext, reason, success = true, detail = null)
+-             } catch (e: Exception) {
+-                 Log.w(TAG, "Failed to send tamper alert for $reason", e)
+-+                postResultNotification(
+-+                    appContext, reason, success = false,
+-+                    detail = e.message ?: e.javaClass.simpleName,
+-+                )
+-             }
+-         }.start()
+-     }
+-@@ -111,44 +135,105 @@ object TamperAlertMailer {
+-         else -> Pair("BlockIT alert", "A tamper attempt ($reason) was detected on this device.")
+-     }
+- 
+-+    /**
+-+     * Local (device-side) notification confirming what happened, shown on the
+-+     * SAME phone as a diagnostic — not sent to the approver. Lets you verify
+-+     * a tamper alert actually went out (or see exactly why it didn't) without
+-+     * needing a computer + adb hooked up to read logs.
+-+     */
+-+    private fun postResultNotification(
+-+        context: Context,
+-+        reason: String,
+-+        success: Boolean,
+-+        detail: String?,
+-+    ) {
+-+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-+            val channel = NotificationChannel(
+-+                RESULT_CHANNEL_ID,
+-+                "Tamper alert status",
+-+                NotificationManager.IMPORTANCE_DEFAULT,
+-+            ).apply { description = "Confirms whether a tamper alert email/text was sent." }
+-+            nm.createNotificationChannel(channel)
+-+        }
+-+        val title = if (success) "Tamper alert sent" else "Tamper alert FAILED to send"
+-+        val text = if (success) {
+-+            "Notified your approver about: $reason"
+-+        } else {
+-+            "Reason: $reason. ${detail ?: "Unknown error."}"
+-+        }
+-+        val builder = Notification.Builder(context, RESULT_CHANNEL_ID)
+-+            .setContentTitle(title)
+-+            .setContentText(text)
+-+            .setStyle(Notification.BigTextStyle().bigText(text))
+-+            .setSmallIcon(
+-+                if (success) android.R.drawable.stat_sys_warning
+-+                else android.R.drawable.stat_notify_error
+-+            )
+-+            .setAutoCancel(true)
+-+        nm.notify(RESULT_NOTIFICATION_ID, builder.build())
+-+    }
+-+
+-+    /** Reads one SMTP response and throws if the status code isn't 2xx/3xx. */
+-+    private fun BufferedReader.readSmtpResponse(context: String): String {
+-+        val sb = StringBuilder()
+-+        var line = readLine() ?: throw IOException("$context: connection closed unexpectedly")
+-+        while (true) {
+-+            sb.append(line).append('\n')
+-+            // Multi-line SMTP responses use "250-" for all but the last line,
+-+            // which uses "250 ". Stop once we hit a line with a space at index 3.
+-+            if (line.length < 4 || line[3] != '-') break
+-+            line = readLine() ?: throw IOException("$context: connection closed mid-response")
+-+        }
+-+        val code = sb.toString().take(3).toIntOrNull()
+-+        if (code == null || code >= 400) {
+-+            throw IOException("$context failed: ${sb.toString().trim()}")
+-+        }
+-+        return sb.toString()
+-+    }
+-+
+-     private fun send(cfg: MailConfig, reason: String) {
+-         val (subject, body) = subjectAndBodyFor(reason)
+--        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+--        factory.createSocket().use { socket ->
+--            socket.connect(InetSocketAddress(SMTP_HOST, SMTP_PORT), 15_000)
+--            socket.soTimeout = 15_000
+--            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+--            val writer = PrintWriter(socket.getOutputStream(), true)
+- 
+--            fun readResponse(): String {
+--                val sb = StringBuilder()
+--                var line = reader.readLine()
+--                while (line != null) {
+--                    sb.append(line).append('\n')
+--                    // Multi-line SMTP responses use "250-" for all but the last line,
+--                    // which uses "250 ". Stop once we hit a line with a space at index 3.
+--                    if (line.length < 4 || line[3] != '-') break
+--                    line = reader.readLine()
+--                }
+--                return sb.toString()
+--            }
+-+        // Connect a plain socket first (with a real, enforceable connect
+-+        // timeout), THEN layer TLS on top of it — createSocket(host, port)
+-+        // directly can hang indefinitely on a bad network, and the no-arg
+-+        // createSocket()+connect() combo used previously doesn't reliably set
+-+        // up SNI on all Android/JSSE versions, which some mail servers
+-+        // (including Gmail) can reject during the handshake. Wrapping an
+-+        // already-connected plain socket is the documented reliable pattern.
+-+        val plain = Socket()
+-+        plain.connect(InetSocketAddress(SMTP_HOST, SMTP_PORT), 15_000)
+-+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+-+        val socket = factory.createSocket(plain, SMTP_HOST, SMTP_PORT, true) as SSLSocket
+-+        socket.soTimeout = 15_000
+-+        socket.use {
+-+            it.startHandshake()
+-+            val reader = BufferedReader(InputStreamReader(it.getInputStream(), Charsets.UTF_8))
+-+            val writer = PrintWriter(it.getOutputStream(), true)
+- 
+--            fun command(cmd: String): String {
+-+            fun command(cmd: String, label: String): String {
+-                 writer.print(cmd + "\r\n")
+-                 writer.flush()
+--                return readResponse()
+-+                return reader.readSmtpResponse(label)
+-             }
+- 
+--            readResponse() // server greeting
+--            command("EHLO blockit.mobile")
+--            command("AUTH LOGIN")
+--            command(Base64.encodeToString(cfg.gmailAddress.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+--            command(Base64.encodeToString(cfg.appPassword.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+--            command("MAIL FROM:<${cfg.gmailAddress}>")
+-+            reader.readSmtpResponse("greeting")
+-+            command("EHLO blockit.mobile", "EHLO")
+-+            command("AUTH LOGIN", "AUTH LOGIN")
+-+            command(
+-+                Base64.encodeToString(cfg.gmailAddress.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
+-+                "username",
+-+            )
+-+            command(
+-+                Base64.encodeToString(cfg.appPassword.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
+-+                "password (check the Gmail App Password in Settings)",
+-+            )
+-+            command("MAIL FROM:<${cfg.gmailAddress}>", "MAIL FROM")
+-             for (to in cfg.recipients) {
+--                command("RCPT TO:<$to>")
+-+                command("RCPT TO:<$to>", "RCPT TO:<$to>")
+-             }
+--            command("DATA")
+-+            command("DATA", "DATA")
+-             val toHeader = cfg.recipients.joinToString(", ")
+-             val message = buildString {
+-                 append("From: BlockIT <${cfg.gmailAddress}>\r\n")
+-@@ -161,8 +246,8 @@ object TamperAlertMailer {
+-             }
+-             writer.print(message)
+-             writer.flush()
+--            readResponse()
+--            command("QUIT")
+-+            reader.readSmtpResponse("message body")
+-+            command("QUIT", "QUIT")
+-         }
+-     }
+- }
+--- 
+-2.43.0
+-
+-- 
+2.43.0
+

@@ -81,8 +81,23 @@ class PendingRequest {
   /// (In-Reply-To) reply back to this request.
   final String? messageId;
 
+  /// Who the approval email actually went to. Null means "whatever
+  /// AppConfig.approverEmails is at reminder time" (the common case — unlock
+  /// and blocklist/site-remove requests go to every partner); requests that
+  /// are gated on a SPECIFIC person (partner_add/remove -> approverEmails[0],
+  /// partner_invite -> the invitee) store that explicitly so a reminder goes
+  /// to the right inbox even if the partner list changes later.
+  final List<String>? recipients;
+
   RequestStatus status;
   DateTime? resolvedAt;
+
+  /// When the last reminder email was sent for this request, if any. Used by
+  /// BlockEngineService.sendReminders() to both gate "has it been long
+  /// enough since sentAt to remind at all" and "has it been long enough
+  /// since the last reminder to send another one" (so it nags periodically
+  /// rather than once).
+  DateTime? lastReminderAt;
 
   PendingRequest({
     required this.id,
@@ -93,13 +108,16 @@ class PendingRequest {
     this.target,
     this.durationMinutes,
     this.messageId,
+    this.recipients,
     this.status = RequestStatus.pending,
     this.resolvedAt,
+    this.lastReminderAt,
   });
 
   factory PendingRequest.fromJson(Map<String, dynamic> json) {
     final statusStr = (json['status'] ?? 'pending').toString();
     final duration = json['duration_minutes'];
+    final rawRecipients = json['recipients'];
     return PendingRequest(
       id: (json['id'] as num).toInt(),
       type: requestTypeFromWire((json['type'] ?? 'unlock').toString()),
@@ -110,12 +128,18 @@ class PendingRequest {
       sentAt: DateTime.tryParse((json['sent_at'] ?? '').toString()) ??
           DateTime.now(),
       messageId: json['message_id']?.toString(),
+      recipients: (rawRecipients is List)
+          ? rawRecipients.map((e) => e.toString()).toList()
+          : null,
       status: RequestStatus.values.firstWhere(
         (s) => s.name == statusStr,
         orElse: () => RequestStatus.pending,
       ),
       resolvedAt: json['resolved_at'] != null
           ? DateTime.tryParse(json['resolved_at'].toString())
+          : null,
+      lastReminderAt: json['last_reminder_at'] != null
+          ? DateTime.tryParse(json['last_reminder_at'].toString())
           : null,
     );
   }
@@ -136,7 +160,11 @@ class PendingRequest {
           durationMinutes == 'indefinite' ? 'indefinite' : int.tryParse(durationMinutes!) ?? durationMinutes;
     }
     if (messageId != null) map['message_id'] = messageId;
+    if (recipients != null) map['recipients'] = recipients;
     if (resolvedAt != null) map['resolved_at'] = resolvedAt!.toIso8601String();
+    if (lastReminderAt != null) {
+      map['last_reminder_at'] = lastReminderAt!.toIso8601String();
+    }
     return map;
   }
 }

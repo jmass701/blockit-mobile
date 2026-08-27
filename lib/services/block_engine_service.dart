@@ -74,11 +74,88 @@ class BlockEngineService {
       final cfg = await _storage.loadConfig();
       if (!cfg.isValid) return; // nothing to poll until Gmail is set up
       await applyReplies(cfg);
+      await sendReminders(cfg);
     } catch (_) {
       // Swallow — retry on the next tick.
     } finally {
       _cycleInFlight = false;
     }
+  }
+
+  /// How long a request sits untouched before it earns its first reminder,
+  /// and the minimum gap between reminders after that — so a stuck approval
+  /// (like a partner invite nobody's replied to) gets nagged periodically
+  /// instead of silently sitting until someone happens to notice the app.
+  static const Duration reminderAfter = Duration(hours: 24);
+  static const Duration reminderEvery = Duration(hours: 24);
+
+  /// Re-sends the approval email for any pending request that's been
+  /// waiting long enough, so it doesn't rely on the approver spotting the
+  /// original — same [ref:N] tag as the original (sendApprovalEmail embeds
+  /// it deterministically from the request id), so a reply to the reminder
+  /// still matches correctly even without proper email threading.
+  Future<void> sendReminders(AppConfig cfg) async {
+    final requests = await _storage.loadPendingRequests();
+    final state = await _storage.loadState();
+    final now = DateTime.now();
+    var changed = false;
+
+    for (final req in requests) {
+      if (req.status != RequestStatus.pending) continue;
+      if (now.difference(req.sentAt) < reminderAfter) continue;
+      final last = req.lastReminderAt;
+      if (last != null && now.difference(last) < reminderEvery) continue;
+
+      final recipients = req.recipients ?? cfg.approverEmails;
+      if (recipients.isEmpty) continue;
+
+      try {
+        await _email.sendApprovalEmail(
+          cfg,
+          req.id,
+          'Reminder — this is still waiting on your approval: '
+          '${requestTypeLabels[req.type] ?? 'Request'} "${req.detail}" '
+          '(originally sent ${_relativeAge(now.difference(req.sentAt))} ago).',
+          recipients: recipients,
+        );
+        req.lastReminderAt = now;
+        changed = true;
+      } catch (_) {
+        // Try again next cycle.
+      }
+    }
+
+    if (changed) await _storage.saveState(state, requests);
+  }
+
+  /// Sends a reminder for one specific request right now, ignoring the
+  /// reminderAfter/reminderEvery gates — for the manual "Remind" button in
+  /// the app rather than waiting on the automatic 24h cadence.
+  Future<bool> sendReminderNow(AppConfig cfg, int requestId) async {
+    final requests = await _storage.loadPendingRequests();
+    final state = await _storage.loadState();
+    final req = _firstWhereOrNull(requests, (r) => r.id == requestId);
+    if (req == null || req.status != RequestStatus.pending) return false;
+
+    final recipients = req.recipients ?? cfg.approverEmails;
+    if (recipients.isEmpty) return false;
+
+    await _email.sendApprovalEmail(
+      cfg,
+      req.id,
+      'Reminder — this is still waiting on your approval: '
+      '${requestTypeLabels[req.type] ?? 'Request'} "${req.detail}".',
+      recipients: recipients,
+    );
+    req.lastReminderAt = DateTime.now();
+    await _storage.saveState(state, requests);
+    return true;
+  }
+
+  String _relativeAge(Duration d) {
+    if (d.inDays >= 1) return '${d.inDays} day${d.inDays == 1 ? '' : 's'}';
+    if (d.inHours >= 1) return '${d.inHours} hour${d.inHours == 1 ? '' : 's'}';
+    return '${d.inMinutes} minute${d.inMinutes == 1 ? '' : 's'}';
   }
 
   /// Ported from blocker.py apply_replies(). Fetches replies, matches each to a
@@ -207,6 +284,10 @@ class BlockEngineService {
             detail: email,
             sentAt: DateTime.now(),
             messageId: sent.messageId,
+            // The invite goes to the new person specifically — a reminder
+            // must go back to them too, not to cfg.approverEmails (which
+            // doesn't even include them yet).
+            recipients: [email],
           ));
           break;
 

@@ -49,8 +49,6 @@ class BlockAccessibilityService : AccessibilityService() {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
 
         val pkg = event.packageName?.toString() ?: return
-        val locked = JsonState.lockedAppPackages(this)
-        DebugLog.log(this, "A11y", "event pkg=$pkg lockedCount=${locked.size} locked=$locked")
 
         // Tamper detection: someone opened the system uninstall-confirmation
         // dialog (or the app-info page, which is where the Uninstall button
@@ -59,6 +57,19 @@ class BlockAccessibilityService : AccessibilityService() {
         // and immediately backing out — same trade-off as blocking a locked
         // app. It won't catch every path (a determined user could disable
         // Accessibility first) but that itself fires its own alert below.
+        //
+        // Checked FIRST — before the JsonState/DebugLog disk I/O further down,
+        // which used to run unconditionally on every single event before this
+        // branch even got a chance to look. That ordering was real, avoidable
+        // latency sitting in front of the single most time-sensitive reaction
+        // in the app: a fast/prepared tap on "Uninstall" can land in the gap
+        // between the dialog appearing and performGlobalAction(HOME) actually
+        // taking effect. This can't be made airtight — Android gives no way
+        // for a normal (non-Device-Owner) app to actually BLOCK the system
+        // uninstall dialog, only to react to it (see TamperAlertMailer's doc
+        // comment) — but reacting before touching disk, and retrying the
+        // eject once if the OS reports it didn't take, meaningfully narrows
+        // the window instead of padding it with avoidable work.
         if (pkg in installerPackages) {
             val text = event.text?.joinToString(" ") ?: ""
             val cls = event.className?.toString() ?: ""
@@ -68,14 +79,22 @@ class BlockAccessibilityService : AccessibilityService() {
             if (mentionsUs && (cls.contains("Uninstall", ignoreCase = true) ||
                     text.contains("uninstall", ignoreCase = true))
             ) {
+                val kicked = performGlobalAction(GLOBAL_ACTION_HOME)
+                if (!kicked) performGlobalAction(GLOBAL_ACTION_HOME)
                 TamperAlertMailer.sendAlert(this, "uninstall_attempt")
-                performGlobalAction(GLOBAL_ACTION_HOME)
+                DebugLog.log(
+                    this, "A11y",
+                    "uninstall dialog detected pkg=$pkg cls=$cls — kicked home (ok=$kicked)"
+                )
                 return
             }
         }
 
         // Ignore our own UI and the system launcher/home.
         if (pkg == packageName) return
+
+        val locked = JsonState.lockedAppPackages(this)
+        DebugLog.log(this, "A11y", "event pkg=$pkg lockedCount=${locked.size} locked=$locked")
 
         if (!locked.contains(pkg.lowercase())) {
             // User navigated away from a blocked app — reset the debounce.

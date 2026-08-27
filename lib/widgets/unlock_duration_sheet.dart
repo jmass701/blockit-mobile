@@ -2,18 +2,38 @@
 /// equivalent of the web dashboard's #unlockModal (5 min / 30 min / 1 hour /
 /// until re-locked). Returns the chosen duration as one of "5" / "30" / "60" /
 /// "indefinite" (the exact wire values dashboard_server's VALID_DURATIONS
-/// accepts), or null if cancelled.
+/// accepts), the sentinel [kUsePinSentinel] if the user picked "Use in-person
+/// PIN instead", or null if cancelled.
 library;
 
 import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
 
+/// Returned by [UnlockDurationSheet.show] when the user chose the in-person
+/// PIN path instead of an email request. Not a valid duration value itself —
+/// the caller (HomeScreen._requestUnlock) checks for it before treating the
+/// result as a duration.
+const String kUsePinSentinel = 'use_pin';
+
 class UnlockDurationSheet extends StatelessWidget {
   final String itemName;
-  const UnlockDurationSheet({super.key, required this.itemName});
 
-  static Future<String?> show(BuildContext context, String itemName) {
+  /// Whether an in-person PIN is configured — shows the "Use in-person PIN
+  /// instead" option only when true, since there's nothing to use otherwise.
+  final bool hasPin;
+
+  const UnlockDurationSheet({
+    super.key,
+    required this.itemName,
+    this.hasPin = false,
+  });
+
+  static Future<String?> show(
+    BuildContext context,
+    String itemName, {
+    bool hasPin = false,
+  }) {
     return showModalBottomSheet<String>(
       context: context,
       backgroundColor: AppColors.card,
@@ -21,7 +41,7 @@ class UnlockDurationSheet extends StatelessWidget {
         borderRadius:
             BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
       ),
-      builder: (_) => UnlockDurationSheet(itemName: itemName),
+      builder: (_) => UnlockDurationSheet(itemName: itemName, hasPin: hasPin),
     );
   }
 
@@ -59,7 +79,46 @@ class UnlockDurationSheet extends StatelessWidget {
             _option(context, '30 minutes', '30'),
             _option(context, '1 hour', '60'),
             _option(context, 'Until I re-lock it', 'indefinite'),
-            const SizedBox(height: 6),
+            if (hasPin) ...[
+              const SizedBox(height: 6),
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    Expanded(child: Divider(color: AppColors.gray200)),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8),
+                      child: Text('or',
+                          style: TextStyle(
+                              fontSize: 12, color: AppColors.gray500)),
+                    ),
+                    Expanded(child: Divider(color: AppColors.gray200)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () =>
+                      Navigator.of(context).pop(kUsePinSentinel),
+                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                  label: const Text('Use in-person PIN instead'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.teal,
+                    side: const BorderSide(color: AppColors.teal, width: 1.5),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Skips the email request and unlocks immediately — but '
+                'always sends your approval partner a tamper alert.',
+                style: TextStyle(fontSize: 11.5, color: AppColors.gray500),
+              ),
+            ],
+            const SizedBox(height: 10),
             SizedBox(
               width: double.infinity,
               child: OutlinedButton(

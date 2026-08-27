@@ -20,6 +20,10 @@
 ///  * Every reply's From address (lowercased) is returned, because partner_add
 ///    (only approver_emails[0] may approve) and partner_invite (only the
 ///    invitee may accept) are authorization-gated on sender identity.
+///  * The HTML part renders Approve/Deny buttons as mailto: links that
+///    pre-fill "APPROVE [ref:N]" / "DENY [ref:N]" — the approver taps a
+///    button, then Send, rather than typing a reply. See sendApprovalEmail()
+///    for why this can't be a true one-tap action without a hosted backend.
 library;
 
 import 'package:enough_mail/enough_mail.dart';
@@ -107,10 +111,18 @@ class EmailService {
   /// just that list (used for partner_add/remove/invite, which only one
   /// specific person may act on); otherwise sends to every approval partner.
   ///
-  /// Note: unlike the Windows app we do NOT render mailto: Approve/Deny buttons
-  /// (they're unreliable on Android) — the partner replies from any mail client
-  /// with "APPROVE [ref:N]" / "DENY [ref:N]", or a genuine Reply of just
-  /// "APPROVE"/"DENY". The [ref:<id>] tag is embedded plainly in the body.
+  /// Includes big Approve/Deny "buttons" in the HTML part, each a mailto:
+  /// link that pre-fills a reply with just "APPROVE [ref:N]" / "DENY [ref:N]"
+  /// — so the partner taps a button, then Send, instead of typing a reply
+  /// from scratch. This can't be a true one-tap action: there's no backend
+  /// server here (everything is on-device SMTP/IMAP, like the Windows app),
+  /// so nothing can receive a button click directly — the partner's mail app
+  /// still has to actually send the pre-filled reply for it to be seen. The
+  /// [ref:<id>] tag is what makes that pre-filled reply matchable even when
+  /// (as is normal for a mailto-composed message) it carries no In-Reply-To
+  /// threading headers — see fetchApprovalReplies()'s two match paths. The
+  /// plain-text part keeps the original type-APPROVE/DENY instructions as a
+  /// fallback for mail clients that don't render HTML.
   Future<SentApproval> sendApprovalEmail(
     AppConfig cfg,
     int reqId,
@@ -131,11 +143,35 @@ class EmailService {
         'If your reply does not thread properly, include this tag so BlockIT '
         'can match it: $refTag';
 
+    final approveUri = _replyMailto(cfg.gmailAddress, 'APPROVE $refTag');
+    final denyUri = _replyMailto(cfg.gmailAddress, 'DENY $refTag');
+    final html = '''
+<div style="font-family: -apple-system, Roboto, Arial, sans-serif; font-size: 15px; color: #111827; line-height: 1.5;">
+  <p>${_escapeHtml(description)}</p>
+  <table role="presentation" cellpadding="0" cellspacing="0" style="margin: 20px 0;">
+    <tr>
+      <td style="padding-right: 10px;">
+        <a href="$approveUri" style="display: inline-block; background: #16A34A; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Approve</a>
+      </td>
+      <td>
+        <a href="$denyUri" style="display: inline-block; background: #DC2626; color: #ffffff; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">Deny</a>
+      </td>
+    </tr>
+  </table>
+  <p style="color: #6B7280; font-size: 13px;">
+    Tapping a button opens a reply pre-filled with APPROVE or DENY — you
+    still need to hit Send in your mail app. You can also just reply to this
+    email yourself with the word APPROVE or DENY.
+  </p>
+</div>
+''';
+
     final message = Message()
       ..from = Address(cfg.gmailAddress)
       ..recipients.addAll(to)
       ..subject = kApprovalSubject
       ..text = body
+      ..html = html
       // mailer lets us pin a Message-ID via a custom header so the value we
       // store matches what the recipient's client threads against.
       ..headers['Message-ID'] = messageId;
@@ -143,6 +179,24 @@ class EmailService {
     await send(message, _smtp(cfg));
     return SentApproval(messageId);
   }
+
+  /// A mailto: URI that opens a new message addressed back to [gmailAddress]
+  /// with the approval subject and [prefilledBody] already filled in — the
+  /// "button" behind the Approve/Deny links.
+  Uri _replyMailto(String gmailAddress, String prefilledBody) => Uri(
+        scheme: 'mailto',
+        path: gmailAddress,
+        queryParameters: {
+          'subject': 'Re: $kApprovalSubject',
+          'body': prefilledBody,
+        },
+      );
+
+  String _escapeHtml(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
 
   // ---- IMAP poll ------------------------------------------------------------
 

@@ -231,6 +231,7 @@ class LocalApiService {
         detail: email,
         sentAt: DateTime.now(),
         messageId: sent.messageId,
+        recipients: [cfg.approverEmails.first],
       ));
       await _storage.saveState(state, requests);
       return ApiResult(ok: true, immediate: false, requestId: reqId);
@@ -272,6 +273,7 @@ class LocalApiService {
         detail: email,
         sentAt: DateTime.now(),
         messageId: sent.messageId,
+        recipients: [cfg.approverEmails.first],
       ));
       await _storage.saveState(state, requests);
       return ApiResult(ok: true, requestId: reqId);
@@ -378,11 +380,36 @@ class LocalApiService {
         detail: 'adult_content_filter',
         sentAt: DateTime.now(),
         messageId: sent.messageId,
+        recipients: [cfg.approverEmails.first],
       ));
       await _storage.saveState(state, requests);
       return ApiResult(ok: true, requestId: reqId);
     } catch (e) {
       return ApiResult.error("Couldn't send the request email: $e");
+    }
+  }
+
+  /// Manually nudges one pending request's approver right now — the "Remind"
+  /// button in the Request status list. Automatic reminders also go out on
+  /// their own (BlockEngineService.sendReminders, every ~24h a request sits
+  /// unresolved) but this lets the user trigger one immediately instead of
+  /// waiting, e.g. right after confirming with their partner that a request
+  /// email seems to have gone missing.
+  Future<ApiResult> sendReminderNow(int requestId) async {
+    final cfg = await _storage.loadConfig();
+    if (!cfg.isValid) {
+      return ApiResult.error(
+          'Finish setting up the Gmail account in Settings first.');
+    }
+    try {
+      final sent = await _engine.sendReminderNow(cfg, requestId);
+      if (!sent) {
+        return ApiResult.error(
+            "Couldn't find that request, or it's already resolved.");
+      }
+      return const ApiResult(ok: true, immediate: true);
+    } catch (e) {
+      return ApiResult.error("Couldn't send the reminder: $e");
     }
   }
 

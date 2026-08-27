@@ -96,9 +96,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _requestUnlock(ItemStatus s) async {
-    final duration =
-        await UnlockDurationSheet.show(context, s.item.name);
+    final duration = await UnlockDurationSheet.show(context, s.item.name,
+        hasPin: _hasPin);
     if (duration == null) return;
+    if (duration == kUsePinSentinel) {
+      await _unlockWithPin(s);
+      return;
+    }
     final res = await _api.requestUnlock(s.item, duration);
     if (res.ok) {
       _confirm('Unlock request #${res.requestId} sent for "${s.item.name}"');
@@ -190,6 +194,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _cancelRequest(int id) async {
     await _api.cancelRequest(id);
     _confirm('Removed');
+    _refresh();
+  }
+
+  Future<void> _sendReminder(int id) async {
+    final res = await _api.sendReminderNow(id);
+    if (res.ok) {
+      _confirm('Reminder sent');
+    } else {
+      _confirm(res.error ?? 'Could not send reminder', error: true);
+    }
     _refresh();
   }
 
@@ -293,6 +307,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ...requests.map((r) => RequestCard(
                     request: r,
                     onDismiss: () => _cancelRequest(r.id),
+                    onRemind: () => _sendReminder(r.id),
                   )),
           ],
         ),

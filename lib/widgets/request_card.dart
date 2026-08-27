@@ -14,10 +14,15 @@ class RequestCard extends StatelessWidget {
   final PendingRequest request;
   final VoidCallback onDismiss;
 
+  /// Manually nudge the approver right now — only offered for still-pending
+  /// requests. Null hides the button (e.g. for resolved requests).
+  final VoidCallback? onRemind;
+
   const RequestCard({
     super.key,
     required this.request,
     required this.onDismiss,
+    this.onRemind,
   });
 
   @override
@@ -55,6 +60,21 @@ class RequestCard extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           _badge(),
+          if (pending && onRemind != null) ...[
+            const SizedBox(width: 8),
+            OutlinedButton(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppColors.teal,
+                side: const BorderSide(color: AppColors.teal, width: 1.5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                minimumSize: const Size(0, 0),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: onRemind,
+              child: const Text('Remind', style: TextStyle(fontSize: 12.5)),
+            ),
+          ],
           const SizedBox(width: 8),
           OutlinedButton(
             style: OutlinedButton.styleFrom(
