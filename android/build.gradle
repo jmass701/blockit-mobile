@@ -5,14 +5,18 @@ allprojects {
     }
 }
 
-rootProject.buildDir = "../build"
+// Project.buildDir's setter is long-deprecated (Gradle 7+) in favor of the
+// layout.buildDirectory property — use that form so this keeps working now
+// that the project is on Gradle 9.
+rootProject.layout.buildDirectory.set(file("../build"))
 subprojects {
-    project.buildDir = "${rootProject.buildDir}/${project.name}"
+    project.layout.buildDirectory.set(
+        file("${rootProject.layout.buildDirectory.get().asFile}/${project.name}"))
 }
 subprojects {
     project.evaluationDependsOn(":app")
 }
 
 tasks.register("clean", Delete) {
-    delete rootProject.buildDir
+    delete rootProject.layout.buildDirectory.get().asFile
 }
