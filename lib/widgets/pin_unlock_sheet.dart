@@ -81,9 +81,7 @@ class _PinUnlockSheetState extends State<PinUnlockSheet> {
                       fontSize: 17, fontWeight: FontWeight.w700)),
               const SizedBox(height: 6),
               const Text(
-                'For when your approval partner is right here. This skips '
-                'the email request and unlocks immediately — but always '
-                'sends them a tamper alert the moment the PIN is used.',
+                'Skips the puzzle gauntlet and unlocks immediately.',
                 style: TextStyle(
                     fontSize: 13, color: AppColors.gray500, height: 1.4),
               ),

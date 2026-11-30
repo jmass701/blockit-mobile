@@ -1,19 +1,14 @@
-/// SettingsScreen — the Flutter counterpart of the web dashboard's #settingsModal.
-///   * Collapsible Gmail account section (tap the label to expand; auto-expanded
-///     when the account isn't set up yet — matches setGmailFieldsOpen()).
-///   * Approval Partners list showing existing partners plus the pending states:
-///       - "Awaiting approval"  (partner_add — first partner hasn't approved)
-///       - "Invite sent"        (partner_invite — invitee hasn't accepted)
-///       - "Removal pending"    (partner_remove)
-///     add/remove wired to the two-stage flow in LocalApiService.
+/// SettingsScreen — app settings. With no partner/approval system, this is
+/// now just:
+///   * Strict content filter toggle (immediate either way).
+///   * In-person PIN (instant-unlock shortcut past the puzzle gauntlet).
+///   * Unlock puzzles (count + difficulty) — the everyday unlock gate.
+///   * Debug log (on-device diagnostics for the native enforcement services).
 ///   * A close (X) affordance (the AppBar back button here).
 library;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
-import '../models/pending_request.dart';
 import '../services/local_api_service.dart';
 import '../services/native_bridge.dart';
 import '../theme/app_theme.dart';
@@ -28,33 +23,17 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final LocalApiService _api = LocalApiService.instance;
 
-  final _gmailController = TextEditingController();
-  final _passwordController = TextEditingController();
-  final _partnerController = TextEditingController();
-  final _smsGatewayController = TextEditingController();
   final _pinController = TextEditingController();
   final _pinConfirmController = TextEditingController();
   final _currentPinController = TextEditingController();
-  late final TapGestureRecognizer _appPasswordsLinkRecognizer =
-      TapGestureRecognizer()..onTap = _openAppPasswordsPage;
 
-  bool _gmailOpen = false;
-  bool _obscurePassword = true;
-
-  List<String> _partners = [];
-  List<String> _pendingRemovals = [];
-  List<String> _pendingAdds = [];
-  List<String> _pendingInvites = [];
-  List<String> _smsGateways = [];
   bool _contentFilterEnabled = false;
-  bool _contentFilterDisablePending = false;
   bool _hasPin = false;
   bool _pinOpen = false;
   bool _obscurePin = true;
   int _puzzleCount = 3;
   String _puzzleDifficulty = 'medium';
   bool _puzzleOpen = false;
-  String? _error;
   bool _loading = true;
 
   // Debug log — on-device diagnostics for the accessibility/VPN enforcement
@@ -71,44 +50,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _load() async {
     final cfg = await _api.getSettings();
-    final snap = await _api.status();
-    final pending = snap.pendingRequests
-        .where((r) => r.status == RequestStatus.pending)
-        .toList();
     setState(() {
-      _gmailController.text = cfg.gmailAddress;
-      _passwordController.text = cfg.gmailAppPassword;
-      _partners = cfg.approverEmails;
-      _pendingRemovals = _detailsOf(pending, RequestType.partnerRemove);
-      _pendingAdds = _detailsOf(pending, RequestType.partnerAdd);
-      _pendingInvites = _detailsOf(pending, RequestType.partnerInvite);
-      _smsGateways = cfg.tamperAlertSmsGateways;
       _contentFilterEnabled = cfg.adultContentFilterEnabled;
-      _contentFilterDisablePending = pending
-          .any((r) => r.type == RequestType.contentFilterDisable);
       _hasPin = cfg.hasInPersonPin;
       _puzzleCount = cfg.puzzleCount;
       _puzzleDifficulty = cfg.puzzleDifficulty;
-      // Auto-expand the Gmail section when it isn't configured yet.
-      _gmailOpen =
-          cfg.gmailAddress.isEmpty || cfg.gmailAppPassword.isEmpty;
       _loading = false;
     });
-  }
-
-  List<String> _detailsOf(List<PendingRequest> reqs, RequestType type) =>
-      reqs.where((r) => r.type == type).map((r) => r.detail).toList();
-
-  Future<void> _openAppPasswordsPage() async {
-    final uri = Uri.parse('https://myaccount.google.com/apppasswords');
-    try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } catch (_) {
-      _toast(
-          'Could not open the link — visit myaccount.google.com/apppasswords '
-          'in your browser.',
-          error: true);
-    }
   }
 
   Future<void> _refreshDebugLog() async {
@@ -123,14 +71,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
-    _gmailController.dispose();
-    _passwordController.dispose();
-    _partnerController.dispose();
-    _smsGatewayController.dispose();
     _pinController.dispose();
     _pinConfirmController.dispose();
     _currentPinController.dispose();
-    _appPasswordsLinkRecognizer.dispose();
     super.dispose();
   }
 
@@ -142,78 +85,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ));
   }
 
-  Future<void> _save() async {
-    setState(() => _error = null);
-    final res = await _api.saveSettings(
-      gmailAddress: _gmailController.text,
-      gmailAppPassword: _passwordController.text,
-    );
-    if (res.ok) {
-      _toast('Settings saved');
-      await _load();
-    } else {
-      setState(() => _error = res.error);
-    }
-  }
-
-  Future<void> _addPartner() async {
-    final email = _partnerController.text.trim();
-    if (email.isEmpty) return;
-    final res = await _api.partnersAdd(email);
-    if (res.ok && res.immediate) {
-      _partnerController.clear();
-      _toast(res.added
-          ? 'Added "$email" as a partner'
-          : '"$email" is already a partner');
-    } else if (res.ok && res.requestId != null) {
-      _partnerController.clear();
-      _toast('Request #${res.requestId} sent — needs the first '
-          "partner's approval");
-    } else {
-      _toast(res.error ?? 'Could not add partner', error: true);
-    }
-    await _load();
-  }
-
-  Future<void> _removePartner(String email) async {
-    final res = await _api.partnersRemove(email);
-    if (res.ok) {
-      _toast('Request #${res.requestId} sent — removing "$email" needs '
-          "the first partner's approval");
-    } else {
-      _toast(res.error ?? 'Could not request removal', error: true);
-    }
-    await _load();
-  }
-
-  Future<void> _addSmsGateway() async {
-    final addr = _smsGatewayController.text.trim();
-    if (addr.isEmpty) return;
-    final res = await _api.smsGatewaysAdd(addr);
-    if (res.ok) {
-      _smsGatewayController.clear();
-      _toast(res.added ? 'Added "$addr"' : '"$addr" is already added');
-    } else {
-      _toast(res.error ?? 'Could not add that address', error: true);
-    }
-    await _load();
-  }
-
-  Future<void> _removeSmsGateway(String addr) async {
-    await _api.smsGatewaysRemove(addr);
-    _toast('Removed "$addr"');
-    await _load();
-  }
-
   Future<void> _toggleContentFilter(bool value) async {
-    final res = value
-        ? await _api.contentFilterEnable()
-        : await _api.contentFilterDisable();
-    if (res.ok && res.immediate) {
+    final res = await _api.setContentFilter(value);
+    if (res.ok) {
       _toast(value ? 'Strict content filter turned on' : 'Turned off');
-    } else if (res.ok && res.requestId != null) {
-      _toast('Request #${res.requestId} sent — turning it off needs '
-          "the first partner's approval");
     } else {
       _toast(res.error ?? 'Could not update the content filter', error: true);
     }
@@ -264,6 +139,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await _load();
   }
 
+  Future<void> _savePuzzleSettings({int? count, String? difficulty}) async {
+    final newCount = count ?? _puzzleCount;
+    final newDifficulty = difficulty ?? _puzzleDifficulty;
+    final res = await _api.savePuzzleSettings(
+        count: newCount, difficulty: newDifficulty);
+    if (res.ok) {
+      setState(() {
+        _puzzleCount = newCount;
+        _puzzleDifficulty = newDifficulty;
+      });
+    } else {
+      _toast(res.error ?? 'Could not save puzzle settings', error: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -282,15 +172,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          const Text('Who BlockIT emails for approval.',
-              style: TextStyle(fontSize: 14, color: AppColors.gray500)),
-          const SizedBox(height: 16),
-          _gmailSection(),
-          const Divider(height: 40, color: AppColors.gray200),
-          _partnerSection(),
-          const Divider(height: 40, color: AppColors.gray200),
-          _smsGatewaySection(),
-          const Divider(height: 40, color: AppColors.gray200),
           _contentFilterSection(),
           const Divider(height: 40, color: AppColors.gray200),
           _pinSection(),
@@ -303,296 +184,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _debugLogSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        InkWell(
-          onTap: () {
-            setState(() => _debugOpen = !_debugOpen);
-            if (_debugOpen) _refreshDebugLog();
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text('DEBUG LOG', style: AppTheme.sectionLabel()),
-                ),
-                Icon(_debugOpen ? Icons.expand_less : Icons.expand_more,
-                    size: 20, color: AppColors.gray500),
-              ],
-            ),
-          ),
-        ),
-        if (_debugOpen) ...[
-          const SizedBox(height: 10),
-          const Text(
-            'Raw record of what the app-blocking and site-blocking services '
-            'have actually done on this device — useful for figuring out why '
-            'something did or didn\'t get blocked/alerted. Tap Refresh after '
-            'trying to open a blocked app or toggling Accessibility off.',
-            style: TextStyle(
-                fontSize: 12, color: AppColors.gray500, height: 1.5),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              FilledButton(
-                  onPressed: _refreshDebugLog, child: const Text('Refresh')),
-              const SizedBox(width: 8),
-              TextButton(
-                onPressed: _clearDebugLog,
-                style: TextButton.styleFrom(foregroundColor: AppColors.red),
-                child: const Text('Clear'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF9FAFB),
-              border: Border.all(color: AppColors.gray200),
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-            ),
-            child: SelectableText(
-              _debugLog.isEmpty
-                  ? 'Tap Refresh to load the log.'
-                  : _debugLog,
-              style: const TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: Color(0xFF374151)),
-            ),
-          ),
-          const SizedBox(height: 6),
-          const Text(
-            'Long-press the text above to select all, then copy it to share.',
-            style: TextStyle(fontSize: 11, color: AppColors.gray500),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _gmailSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        InkWell(
-          onTap: () => setState(() => _gmailOpen = !_gmailOpen),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'GMAIL ACCOUNT BLOCKIT SENDS/CHECKS MAIL FROM',
-                    style: AppTheme.sectionLabel(),
-                  ),
-                ),
-                Icon(_gmailOpen ? Icons.expand_less : Icons.expand_more,
-                    size: 20, color: AppColors.gray500),
-              ],
-            ),
-          ),
-        ),
-        if (_gmailOpen) ...[
-          const SizedBox(height: 10),
-          TextField(
-            controller: _gmailController,
-            keyboardType: TextInputType.emailAddress,
-            decoration: const InputDecoration(hintText: 'you@gmail.com'),
-          ),
-          const SizedBox(height: 12),
-          Text('GMAIL APP PASSWORD', style: AppTheme.sectionLabel()),
-          const SizedBox(height: 6),
-          TextField(
-            controller: _passwordController,
-            obscureText: _obscurePassword,
-            decoration: InputDecoration(
-              hintText: '16 characters, no spaces',
-              suffixIcon: TextButton(
-                onPressed: () =>
-                    setState(() => _obscurePassword = !_obscurePassword),
-                child: Text(_obscurePassword ? 'Show' : 'Hide'),
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          RichText(
-            text: TextSpan(
-              style: const TextStyle(fontSize: 12, color: AppColors.gray500),
-              children: [
-                const TextSpan(
-                    text: 'Not your normal Gmail password — generate one '
-                        'at '),
-                TextSpan(
-                  text: 'myaccount.google.com/apppasswords',
-                  style: const TextStyle(
-                      color: AppColors.teal,
-                      decoration: TextDecoration.underline,
-                      fontWeight: FontWeight.w600),
-                  recognizer: _appPasswordsLinkRecognizer,
-                ),
-                const TextSpan(text: ' (needs 2-Step Verification on first).'),
-              ],
-            ),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(_error!,
-                style: const TextStyle(fontSize: 13, color: AppColors.red)),
-          ],
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: _save,
-              style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 12)),
-              child: const Text('Save'),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _partnerSection() {
-    final rows = <Widget>[];
-    for (final email in _partners) {
-      final removalPending = _pendingRemovals.contains(email);
-      rows.add(_partnerRow(
-        email,
-        trailing: removalPending
-            ? _pendingLabel('Removal pending')
-            : TextButton(
-                onPressed: () => _removePartner(email),
-                style: TextButton.styleFrom(
-                    foregroundColor: AppColors.red,
-                    padding: EdgeInsets.zero,
-                    minimumSize: const Size(0, 0),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                child: const Text('Remove',
-                    style: TextStyle(
-                        fontSize: 12, fontWeight: FontWeight.w700)),
-              ),
-      ));
-    }
-    for (final email in _pendingAdds) {
-      rows.add(_partnerRow(email,
-          trailing: _pendingLabel('Awaiting approval')));
-    }
-    for (final email in _pendingInvites) {
-      rows.add(_partnerRow(email, trailing: _pendingLabel('Invite sent')));
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('APPROVAL PARTNERS', style: AppTheme.sectionLabel()),
-        const SizedBox(height: 10),
-        if (rows.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 6),
-            child: Text('No partners yet — add one below.',
-                style: TextStyle(color: AppColors.gray500)),
-          )
-        else
-          ...rows,
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _partnerController,
-                keyboardType: TextInputType.emailAddress,
-                decoration:
-                    const InputDecoration(hintText: "add a partner's email"),
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(onPressed: _addPartner, child: const Text('Add')),
-          ],
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'Any partner can approve an unlock or blocklist change — any one '
-          'reply is enough. Adding or removing a partner is different: only '
-          'the first approval partner can approve those, and there must always '
-          'be at least one partner. Adding someone new is two steps — the '
-          'first partner approves, then the new person gets their own invite '
-          'email and has to accept it themselves. (The very first partner you '
-          'add goes through instantly.)',
-          style: TextStyle(
-              fontSize: 12, color: AppColors.gray500, height: 1.5),
-        ),
-      ],
-    );
-  }
-
-  Widget _smsGatewaySection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('TEXT ALERTS (OPTIONAL)', style: AppTheme.sectionLabel()),
-        const SizedBox(height: 10),
-        if (_smsGateways.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 6),
-            child: Text('No text-alert addresses yet.',
-                style: TextStyle(color: AppColors.gray500)),
-          )
-        else
-          for (final addr in _smsGateways)
-            _partnerRow(
-              addr,
-              trailing: TextButton(
-                onPressed: () => _removeSmsGateway(addr),
-                style: TextButton.styleFrom(
-                    foregroundColor: AppColors.red,
-                    padding: EdgeInsets.zero,
-                    minimumSize: const Size(0, 0),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                child: const Text('Remove',
-                    style: TextStyle(
-                        fontSize: 12, fontWeight: FontWeight.w700)),
-              ),
-            ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _smsGatewayController,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                    hintText: 'e.g. 5551234567@vtext.com'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-                onPressed: _addSmsGateway, child: const Text('Add')),
-          ],
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          "Tamper alerts (uninstall attempt, blocking turned off) also get "
-          "sent here as a text, via your carrier's email-to-SMS gateway — "
-          "find yours by searching \"[your carrier] email to text\". "
-          "Regular unlock/blocklist approval emails are NOT duplicated "
-          "here, only tamper alerts. Not all carriers support this (AT&T "
-          "notably doesn't).",
-          style: TextStyle(
-              fontSize: 12, color: AppColors.gray500, height: 1.5),
-        ),
-      ],
-    );
-  }
-
   Widget _contentFilterSection() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -600,16 +191,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Row(
           children: [
             Expanded(
-              child: Text('STRICT CONTENT FILTER', style: AppTheme.sectionLabel()),
+              child:
+                  Text('STRICT CONTENT FILTER', style: AppTheme.sectionLabel()),
             ),
-            if (_contentFilterDisablePending)
-              _pendingLabel('Turn-off pending')
-            else
-              Switch(
-                value: _contentFilterEnabled,
-                onChanged: _toggleContentFilter,
-                activeColor: AppColors.teal,
-              ),
+            Switch(
+              value: _contentFilterEnabled,
+              onChanged: _toggleContentFilter,
+              activeColor: AppColors.teal,
+            ),
           ],
         ),
         const SizedBox(height: 6),
@@ -617,8 +206,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'When on, all web browsing is routed through a content-filtering '
           'DNS resolver that automatically blocks pornography and other '
           'adult sites — no need to add them to the blocklist yourself. '
-          'Turning it on applies immediately; turning it off needs your '
-          "first approval partner's OK, same as removing a blocked site.",
+          'Turning it on or off both apply immediately.',
           style: TextStyle(
               fontSize: 12, color: AppColors.gray500, height: 1.5),
         ),
@@ -651,13 +239,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 6),
         const Text(
-          'A quick numeric PIN for unlocking a blocked app or site in person '
-          '— e.g. handing your partner the phone — instead of emailing for '
-          'approval. Using the PIN ALWAYS sends a tamper alert to your '
-          "approval partner(s) the moment it's used, so it can never bypass "
-          'blocking quietly. Changing or removing the PIN here also always '
-          'sends a tamper alert, and requires the current PIN — so it '
-          "can't be swapped out quietly either.",
+          'A quick numeric PIN that unlocks a blocked app or site '
+          'immediately, skipping the puzzle gauntlet entirely. Changing or '
+          'removing the PIN here requires the current PIN, so it can\'t be '
+          'swapped out by whoever happens to pick up the phone.',
           style: TextStyle(
               fontSize: 12, color: AppColors.gray500, height: 1.5),
         ),
@@ -717,21 +302,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Future<void> _savePuzzleSettings({int? count, String? difficulty}) async {
-    final newCount = count ?? _puzzleCount;
-    final newDifficulty = difficulty ?? _puzzleDifficulty;
-    final res = await _api.savePuzzleSettings(
-        count: newCount, difficulty: newDifficulty);
-    if (res.ok) {
-      setState(() {
-        _puzzleCount = newCount;
-        _puzzleDifficulty = newDifficulty;
-      });
-    } else {
-      _toast(res.error ?? 'Could not save puzzle settings', error: true);
-    }
-  }
-
   Widget _puzzleSection() {
     const difficulties = ['easy', 'medium', 'hard'];
     return Column(
@@ -755,10 +325,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 6),
         const Text(
-          'Instead of emailing a partner for approval, unlocking a blocked '
-          'app or site now means solving a short memory game this many '
-          'times in a row, at this difficulty. A wrong answer just restarts '
-          'that round — there\'s no penalty, just friction.',
+          'Unlocking a blocked app or site means solving a short memory '
+          'game this many times in a row, at this difficulty. A wrong '
+          'answer just restarts that round — there\'s no penalty, just '
+          'friction.',
           style: TextStyle(
               fontSize: 12, color: AppColors.gray500, height: 1.5),
         ),
@@ -840,27 +410,77 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _partnerRow(String email, {required Widget trailing}) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF9FAFB),
-        border: Border.all(color: AppColors.gray200),
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(email,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 14, fontWeight: FontWeight.w600)),
+  Widget _debugLogSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          onTap: () {
+            setState(() => _debugOpen = !_debugOpen);
+            if (_debugOpen) _refreshDebugLog();
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text('DEBUG LOG', style: AppTheme.sectionLabel()),
+                ),
+                Icon(_debugOpen ? Icons.expand_less : Icons.expand_more,
+                    size: 20, color: AppColors.gray500),
+              ],
+            ),
           ),
-          const SizedBox(width: 8),
-          trailing,
+        ),
+        if (_debugOpen) ...[
+          const SizedBox(height: 10),
+          const Text(
+            'Raw record of what the app-blocking and site-blocking services '
+            'have actually done on this device — useful for figuring out why '
+            'something did or didn\'t get blocked. Tap Refresh after trying '
+            'to open a blocked app or toggling Accessibility off.',
+            style: TextStyle(
+                fontSize: 12, color: AppColors.gray500, height: 1.5),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              FilledButton(
+                  onPressed: _refreshDebugLog, child: const Text('Refresh')),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: _clearDebugLog,
+                style: TextButton.styleFrom(foregroundColor: AppColors.red),
+                child: const Text('Clear'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF9FAFB),
+              border: Border.all(color: AppColors.gray200),
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+            ),
+            child: SelectableText(
+              _debugLog.isEmpty
+                  ? 'Tap Refresh to load the log.'
+                  : _debugLog,
+              style: const TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: Color(0xFF374151)),
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Long-press the text above to select all, then copy it to share.',
+            style: TextStyle(fontSize: 11, color: AppColors.gray500),
+          ),
         ],
-      ),
+      ],
     );
   }
 

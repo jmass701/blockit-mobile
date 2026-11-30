@@ -1,13 +1,10 @@
 /// StorageService — file-based persistence of config.json / blocklist.json /
 /// state.json in the app documents directory (via path_provider), NOT
-/// shared_preferences, so the data mirrors the Windows app's on-disk files and
-/// stays easy to inspect/back up.
+/// shared_preferences, so the data stays easy to inspect/back up.
 ///
-/// Ported from blocker_common.py's load_config/save/load_blocklist/load_state/
-/// save_state and prune_resolved_requests(). IMPORTANT: the Kotlin
-/// AccessibilityService and VpnService read these SAME three files directly
-/// (see JsonState.kt), so the on-disk key names here must stay in lock-step
-/// with that Kotlin code.
+/// IMPORTANT: the Kotlin AccessibilityService and VpnService read these SAME
+/// three files directly (see JsonState.kt), so the on-disk key names here
+/// must stay in lock-step with that Kotlin code.
 library;
 
 import 'dart:convert';
@@ -17,7 +14,6 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/app_config.dart';
 import '../models/blocked_item.dart';
-import '../models/pending_request.dart';
 import '../models/unlock_state.dart';
 
 class Blocklist {
@@ -29,20 +25,6 @@ class Blocklist {
         sites = sites ?? [];
 
   List<BlockedItem> get all => [...apps, ...sites];
-
-  /// Human summary used in unlock-request emails — ported from
-  /// blocker_common.describe_blocklist().
-  String describe() {
-    final parts = <String>[];
-    if (apps.isNotEmpty) {
-      parts.add('apps: ${apps.map((a) => a.name).join(', ')}');
-    }
-    if (sites.isNotEmpty) {
-      parts.add('sites: ${sites.map((s) => s.target).join(', ')}');
-    }
-    if (parts.isEmpty) return 'nothing is currently on the blocklist';
-    return parts.join('; ');
-  }
 }
 
 class StorageService {
@@ -137,59 +119,12 @@ class StorageService {
       });
     }
 
-    final lastSent = <String, DateTime>{};
-    final rawLast = json['last_unlock_request_sent'];
-    if (rawLast is Map) {
-      rawLast.forEach((k, v) {
-        final t = DateTime.tryParse(v.toString());
-        if (t != null) lastSent[k.toString()] = t;
-      });
-    }
-
-    return UnlockState(
-      unlocks: unlocks,
-      lastUnlockRequestSent: lastSent,
-      nextId: (json['next_id'] as num?)?.toInt() ?? 1,
-    );
+    return UnlockState(unlocks: unlocks);
   }
 
-  Future<List<PendingRequest>> loadPendingRequests() async {
-    final json = await _readJson('state.json');
-    final raw = (json['pending_requests'] as List?) ?? const [];
-    return raw
-        .map((e) => PendingRequest.fromJson(Map<String, dynamic>.from(e)))
-        .toList();
-  }
-
-  /// Saves state.json as a single unit (unlocks + bookkeeping + requests),
-  /// matching the Windows app which keeps them all in one file.
-  Future<void> saveState(
-    UnlockState state,
-    List<PendingRequest> requests,
-  ) async {
+  Future<void> saveState(UnlockState state) async {
     await _writeJson('state.json', {
-      'unlocks':
-          state.unlocks.map((k, v) => MapEntry(k, v.toJson())),
-      'last_unlock_request_sent': state.lastUnlockRequestSent
-          .map((k, v) => MapEntry(k, v.toIso8601String())),
-      'pending_requests': requests.map((r) => r.toJson()).toList(),
-      'next_id': state.nextId,
+      'unlocks': state.unlocks.map((k, v) => MapEntry(k, v.toJson())),
     });
-  }
-
-  /// Ported from blocker_common.prune_resolved_requests(): drops resolved
-  /// (approved/denied) requests older than [olderThanHours]; never touches
-  /// still-pending ones regardless of age. Mutates and returns the list.
-  List<PendingRequest> pruneResolvedRequests(
-    List<PendingRequest> requests, {
-    int olderThanHours = 24,
-  }) {
-    final cutoff =
-        DateTime.now().subtract(Duration(hours: olderThanHours));
-    return requests.where((r) {
-      if (r.status == RequestStatus.pending) return true;
-      final resolved = r.resolvedAt ?? r.sentAt;
-      return resolved.isAfter(cutoff);
-    }).toList();
   }
 }

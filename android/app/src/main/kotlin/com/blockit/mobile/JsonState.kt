@@ -46,10 +46,10 @@ object JsonState {
     }
 
     /**
-     * Public read of config.json, for callers (e.g. TamperAlertMailer) that need
-     * the Gmail address/app password/approver list straight off disk, the same
-     * way this object already reads blocklist.json/state.json directly.
-     * Returns null if the file doesn't exist yet (not configured).
+     * Public read of config.json, for callers (e.g. adultContentFilterEnabled
+     * below) that need a setting straight off disk, the same way this object
+     * already reads blocklist.json/state.json directly. Returns null if the
+     * file doesn't exist yet.
      */
     fun readConfigJson(context: Context): JSONObject? {
         val f = File(dataDir(context), "config.json")

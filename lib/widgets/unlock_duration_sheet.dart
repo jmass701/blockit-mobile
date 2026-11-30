@@ -1,9 +1,9 @@
-/// UnlockDurationSheet — the bottom-sheet duration picker, the Flutter
-/// equivalent of the web dashboard's #unlockModal (5 min / 30 min / 1 hour /
-/// until re-locked). Returns the chosen duration as one of "5" / "30" / "60" /
-/// "indefinite" (the exact wire values dashboard_server's VALID_DURATIONS
-/// accepts), the sentinel [kUsePinSentinel] if the user picked "Use in-person
-/// PIN instead", or null if cancelled.
+/// UnlockDurationSheet — the bottom-sheet duration picker (5 min / 30 min /
+/// 1 hour / until re-locked). Returns the chosen duration as one of "5" /
+/// "30" / "60" / "indefinite", the sentinel [kUsePinSentinel] if the user
+/// picked "Use in-person PIN instead", or null if cancelled. Picking a
+/// duration sends the caller (HomeScreen._requestUnlock) into the puzzle
+/// gauntlet; the PIN sentinel skips it entirely.
 library;
 
 import 'package:flutter/material.dart';
@@ -11,9 +11,8 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
 /// Returned by [UnlockDurationSheet.show] when the user chose the in-person
-/// PIN path instead of an email request. Not a valid duration value itself —
-/// the caller (HomeScreen._requestUnlock) checks for it before treating the
-/// result as a duration.
+/// PIN shortcut instead of the puzzle gauntlet. Not a valid duration value
+/// itself — the caller checks for it before treating the result as one.
 const String kUsePinSentinel = 'use_pin';
 
 class UnlockDurationSheet extends StatelessWidget {
@@ -113,8 +112,7 @@ class UnlockDurationSheet extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Skips the puzzles and unlocks immediately — but always '
-                'sends your approval partner a tamper alert.',
+                'Skips the puzzles and unlocks immediately.',
                 style: TextStyle(fontSize: 11.5, color: AppColors.gray500),
               ),
             ],

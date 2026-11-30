@@ -1,10 +1,11 @@
-/// ItemCard — one blocklist entry rendered as a card, matching the web
-/// ".item-card": name, a "APP"/"SITE" kind pill, an "Unlocked · <countdown>"
-/// green pill when unlocked, and the lock/unlock-now + delete action buttons.
+/// ItemCard — one blocklist entry rendered as a card: name, a "APP"/"SITE"
+/// kind pill, an "Unlocked · <countdown>" green pill when unlocked, and the
+/// lock/unlock-now + delete action buttons.
 ///
-///   * locked   -> teal lock button (tap opens the unlock duration sheet)
-///   * unlocked -> green unlock-now button (tap re-locks instantly, no approval)
-///   * delete   -> red outline button (tap requests removal — needs approval)
+///   * locked   -> teal lock button (tap opens the unlock duration sheet,
+///     which leads into the puzzle gauntlet or the in-person PIN)
+///   * unlocked -> green unlock-now button (tap re-locks instantly)
+///   * delete   -> red outline button (tap removes it instantly)
 library;
 
 import 'package:flutter/material.dart';
@@ -22,8 +23,8 @@ class ItemCard extends StatelessWidget {
   final VoidCallback? onCountdownExpired;
 
   /// True once an in-person PIN has been configured in Settings — shows a
-  /// second "unlock with PIN" button alongside the normal email-request lock
-  /// icon when the item is locked.
+  /// second "unlock with PIN" button alongside the normal lock icon (which
+  /// opens the puzzle gauntlet) when the item is locked.
   final bool hasPin;
   final VoidCallback? onUnlockWithPin;
 
@@ -109,7 +110,7 @@ class ItemCard extends StatelessWidget {
             border: AppColors.red,
             icon: Icons.delete_outline,
             iconColor: AppColors.red,
-            tooltip: 'Remove (needs approval)',
+            tooltip: 'Remove',
             onTap: onRequestRemove,
           ),
         ],

@@ -368,12 +368,9 @@ class BlockVpnService : VpnService() {
     /**
      * Called by the OS when the user revokes VPN permission from Settings
      * (Settings > VPN > disconnect/forget), or another app's VPN takes over.
-     * This is the authoritative signal that site blocking just went dark —
-     * fire the alert right here rather than trying to detect it indirectly.
      */
     override fun onRevoke() {
-        DebugLog.log(this, "VPN", "onRevoke — VPN permission revoked, sending tamper alert")
-        TamperAlertMailer.sendAlert(this, "vpn_revoked")
+        DebugLog.log(this, "VPN", "onRevoke — VPN permission revoked")
         EngineEvents.emit("vpn_stopped")
         super.onRevoke()
     }

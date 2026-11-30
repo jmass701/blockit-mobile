@@ -1,10 +1,7 @@
-/// UnlockState — Dart equivalent of state.json's "unlocks" map plus the
-/// bookkeeping fields around it (last_unlock_request_sent, next_id).
-///
-/// Mirrors blocker_common.py's load_state()/save_state() shape and the
-/// is_item_unlocked() / lock_item_now() / lock_all_now() helpers. Each app/site
-/// has its OWN independent lock, keyed by item_key() ("kind:target") — unlocking
-/// one item never touches another.
+/// UnlockState — Dart equivalent of state.json's "unlocks" map: which items
+/// are currently unlocked, and until when. Each app/site has its OWN
+/// independent lock, keyed by item_key() ("kind:target") — unlocking one
+/// item never touches another.
 library;
 
 /// Per-item unlock record: either unlocked until a wall-clock time, or unlocked
@@ -32,19 +29,8 @@ class UnlockState {
   /// item_key -> UnlockInfo
   final Map<String, UnlockInfo> unlocks;
 
-  /// item_key -> ISO timestamp of the last auto-fired unlock request (cooldown).
-  final Map<String, DateTime> lastUnlockRequestSent;
+  UnlockState({Map<String, UnlockInfo>? unlocks}) : unlocks = unlocks ?? {};
 
-  int nextId;
-
-  UnlockState({
-    Map<String, UnlockInfo>? unlocks,
-    Map<String, DateTime>? lastUnlockRequestSent,
-    this.nextId = 1,
-  })  : unlocks = unlocks ?? {},
-        lastUnlockRequestSent = lastUnlockRequestSent ?? {};
-
-  /// Ported from blocker_common.is_item_unlocked().
   bool isItemUnlocked(String key) {
     final info = unlocks[key];
     if (info == null) return false;
@@ -54,17 +40,8 @@ class UnlockState {
     return DateTime.now().isBefore(until);
   }
 
-  /// Ported from blocker_common.lock_item_now() — tightening a restriction,
-  /// so no approval needed.
+  /// Tightening a restriction, so it applies instantly — no gate of any kind.
   void lockItemNow(String key) => unlocks.remove(key);
 
-  /// Ported from blocker_common.lock_all_now().
   void lockAllNow() => unlocks.clear();
-
-  /// Consumes the next request id, mirroring state["next_id"] += 1.
-  int takeNextId() {
-    final id = nextId;
-    nextId += 1;
-    return id;
-  }
 }

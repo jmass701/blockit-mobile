@@ -1,16 +1,13 @@
-/// HomeScreen — the main dashboard, the Flutter counterpart of the web
-/// dashboard_static/index.html <main>. Shows:
-///   * Block list  — one ItemCard per app/site, each with its own lock/unlock
-///     state and countdown; tapping the lock opens the unlock duration sheet.
+/// HomeScreen — the main dashboard. Shows:
+///   * Block list — one ItemCard per app/site, each with its own lock/unlock
+///     state and countdown; tapping the lock opens the unlock duration sheet,
+///     which routes into the puzzle gauntlet (or the in-person PIN shortcut).
 ///   * Add to block list — pick an installed app (native PackageManager) or
-///     type a site domain. Adding tightens restrictions, so it applies
-///     immediately with no approval (add_blocklist_item()'s reasoning).
-///   * Request status — pending/approved/denied cards with a "Clear resolved"
-///     bulk action.
+///     type a site domain. Everything here — adding, removing, locking,
+///     unlocking — applies immediately; there's no approval step anywhere.
 ///
 /// Live refresh: re-queries LocalApiService.status() on a poll, on native
-/// engine events, on engine change notifications, and when the app resumes —
-/// mirroring the web version's 4s poll + focus/visibility refresh.
+/// engine events, on engine change notifications, and when the app resumes.
 library;
 
 import 'dart:async';
@@ -25,7 +22,6 @@ import '../theme/app_theme.dart';
 import '../widgets/item_card.dart';
 import '../widgets/pin_unlock_sheet.dart';
 import '../widgets/puzzle_game_screen.dart';
-import '../widgets/request_card.dart';
 import '../widgets/section_header.dart';
 import '../widgets/unlock_duration_sheet.dart';
 import 'app_picker_screen.dart';
@@ -138,9 +134,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final res = await _api.unlockWithPin(s.item, result.pin,
         duration: result.duration);
     if (res.ok) {
-      _confirm(
-          'Unlocked "${s.item.name}" with PIN — your approval partner has '
-          'been alerted.');
+      _confirm('Unlocked "${s.item.name}" with PIN');
     } else {
       _confirm(res.error ?? 'Could not unlock with that PIN', error: true);
     }
@@ -153,12 +147,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _refresh();
   }
 
-  Future<void> _requestRemove(ItemStatus s) async {
-    final res = await _api.requestChange(isAdd: false, item: s.item);
+  Future<void> _removeItem(ItemStatus s) async {
+    final res = await _api.removeFromBlocklist(s.item);
     if (res.ok) {
-      _confirm('Removal request #${res.requestId} sent — needs approval');
+      _confirm('Removed "${s.item.name}" from the blocklist');
     } else {
-      _confirm(res.error ?? 'Request failed', error: true);
+      _confirm(res.error ?? 'Could not remove it', error: true);
     }
     _refresh();
   }
@@ -181,7 +175,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         target: app.packageName,
         name: app.label,
       );
-      final res = await _api.requestChange(isAdd: true, item: item);
+      final res = await _api.addToBlocklist(item);
       if (res.added) addedCount++;
     }
     _confirm(picked.length == 1
@@ -198,32 +192,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _siteController.clear();
     final item =
         BlockedItem(kind: ItemKind.site, target: val, name: val.toLowerCase());
-    final res = await _api.requestChange(isAdd: true, item: item);
+    final res = await _api.addToBlocklist(item);
     _confirm(res.added ? 'Added "$val"' : '"$val" is already blocked');
-    _refresh();
-  }
-
-  Future<void> _clearResolved() async {
-    final cleared = await _api.clearResolved();
-    _confirm(cleared > 0
-        ? 'Cleared $cleared resolved request${cleared == 1 ? '' : 's'}'
-        : 'Nothing to clear');
-    _refresh();
-  }
-
-  Future<void> _cancelRequest(int id) async {
-    await _api.cancelRequest(id);
-    _confirm('Removed');
-    _refresh();
-  }
-
-  Future<void> _sendReminder(int id) async {
-    final res = await _api.sendReminderNow(id);
-    if (res.ok) {
-      _confirm('Reminder sent');
-    } else {
-      _confirm(res.error ?? 'Could not send reminder', error: true);
-    }
     _refresh();
   }
 
@@ -231,9 +201,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final snap = _snapshot;
     final items = snap?.items ?? const [];
-    final requests = snap?.pendingRequests ?? const [];
-    final hasResolved =
-        requests.any((r) => r.status.name != 'pending');
 
     return Scaffold(
       appBar: AppBar(
@@ -285,9 +252,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             const Padding(
               padding: EdgeInsets.fromLTRB(2, 0, 2, 10),
               child: Text(
-                "Each item's lock icon opens unlock options for just that item "
-                "— unlocking one leaves the others blocked, and re-locking it "
-                "is instant. Removing an item needs your approver's OK.",
+                "Each item's lock icon opens unlock options for just that "
+                "item — unlocking one leaves the others blocked. Re-locking "
+                "and removing an item are both instant, with no approval "
+                "step.",
                 style: TextStyle(fontSize: 12.5, color: AppColors.gray500),
               ),
             ),
@@ -298,37 +266,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     status: s,
                     onRequestUnlock: () => _requestUnlock(s),
                     onLockNow: () => _lockNow(s),
-                    onRequestRemove: () => _requestRemove(s),
+                    onRequestRemove: () => _removeItem(s),
                     onCountdownExpired: _refresh,
                     hasPin: _hasPin,
                     onUnlockWithPin: () => _unlockWithPin(s),
                   )),
-            const SectionHeader('Add to block list', noApproval: true),
+            const SectionHeader('Add to block list'),
             _addAppCard(),
             const SizedBox(height: 12),
             _addSiteCard(),
-            SectionHeader(
-              'Request status',
-              trailing: hasResolved
-                  ? TextButton(
-                      onPressed: _clearResolved,
-                      style: TextButton.styleFrom(
-                          foregroundColor: AppColors.gray500),
-                      child: const Text('Clear resolved',
-                          style: TextStyle(
-                              fontSize: 12.5,
-                              decoration: TextDecoration.underline)),
-                    )
-                  : null,
-            ),
-            if (requests.isEmpty)
-              _empty('Nothing pending.')
-            else
-              ...requests.map((r) => RequestCard(
-                    request: r,
-                    onDismiss: () => _cancelRequest(r.id),
-                    onRemind: () => _sendReminder(r.id),
-                  )),
           ],
         ),
       ),

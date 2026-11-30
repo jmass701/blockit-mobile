@@ -66,10 +66,10 @@ class BlockAccessibilityService : AccessibilityService() {
         // between the dialog appearing and performGlobalAction(HOME) actually
         // taking effect. This can't be made airtight — Android gives no way
         // for a normal (non-Device-Owner) app to actually BLOCK the system
-        // uninstall dialog, only to react to it (see TamperAlertMailer's doc
-        // comment) — but reacting before touching disk, and retrying the
-        // eject once if the OS reports it didn't take, meaningfully narrows
-        // the window instead of padding it with avoidable work.
+        // uninstall dialog, only to react to it — but reacting before
+        // touching disk, and retrying the eject once if the OS reports it
+        // didn't take, meaningfully narrows the window instead of padding
+        // it with avoidable work.
         if (pkg in installerPackages) {
             val text = event.text?.joinToString(" ") ?: ""
             val cls = event.className?.toString() ?: ""
@@ -81,7 +81,6 @@ class BlockAccessibilityService : AccessibilityService() {
             ) {
                 val kicked = performGlobalAction(GLOBAL_ACTION_HOME)
                 if (!kicked) performGlobalAction(GLOBAL_ACTION_HOME)
-                TamperAlertMailer.sendAlert(this, "uninstall_attempt")
                 DebugLog.log(
                     this, "A11y",
                     "uninstall dialog detected pkg=$pkg cls=$cls — kicked home (ok=$kicked)"
@@ -143,14 +142,10 @@ class BlockAccessibilityService : AccessibilityService() {
 
     /**
      * Called when the system tears this service down — most relevantly, right
-     * when the user disables BlockIT's Accessibility permission from Settings.
-     * This is the authoritative signal (unlike the uninstall-screen heuristic
-     * above), so it's the primary way "someone turned off app blocking" gets
-     * reported, not just a best-effort guess.
+     * when someone disables BlockIT's Accessibility permission from Settings.
      */
     override fun onDestroy() {
-        DebugLog.log(this, "A11y", "onDestroy — service torn down, sending tamper alert")
-        TamperAlertMailer.sendAlert(this, "accessibility_disabled")
+        DebugLog.log(this, "A11y", "onDestroy — service torn down")
         super.onDestroy()
     }
 }
