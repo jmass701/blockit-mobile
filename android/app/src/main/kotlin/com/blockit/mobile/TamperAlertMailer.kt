@@ -142,6 +142,12 @@ object TamperAlertMailer {
             "The in-person PIN was just used on this device to unlock a blocked app or " +
                 "site immediately, without going through the usual email approval.",
         )
+        "pin_changed" -> Pair(
+            "BlockIT alert: In-person PIN was changed",
+            "The in-person PIN on this device was just changed or removed in Settings. " +
+                "If this wasn't you, the PIN bypass may no longer be trustworthy — you may " +
+                "want to check in and consider re-adding it with a new PIN only you know.",
+        )
         else -> Pair("BlockIT alert", "A tamper attempt ($reason) was detected on this device.")
     }
 

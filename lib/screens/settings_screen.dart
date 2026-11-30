@@ -34,6 +34,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _smsGatewayController = TextEditingController();
   final _pinController = TextEditingController();
   final _pinConfirmController = TextEditingController();
+  final _currentPinController = TextEditingController();
   late final TapGestureRecognizer _appPasswordsLinkRecognizer =
       TapGestureRecognizer()..onTap = _openAppPasswordsPage;
 
@@ -123,6 +124,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _smsGatewayController.dispose();
     _pinController.dispose();
     _pinConfirmController.dispose();
+    _currentPinController.dispose();
     _appPasswordsLinkRecognizer.dispose();
     super.dispose();
   }
@@ -220,10 +222,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _toast('PINs don\'t match', error: true);
       return;
     }
-    final res = await _api.setInPersonPin(pin);
+    if (_hasPin && _currentPinController.text.trim().isEmpty) {
+      _toast('Enter your current PIN to change it', error: true);
+      return;
+    }
+    final res = await _api.setInPersonPin(
+      pin,
+      currentPin: _hasPin ? _currentPinController.text.trim() : null,
+    );
     if (res.ok) {
       _pinController.clear();
       _pinConfirmController.clear();
+      _currentPinController.clear();
       _toast(_hasPin ? 'PIN changed' : 'In-person PIN set up');
     } else {
       _toast(res.error ?? 'Could not save the PIN', error: true);
@@ -232,10 +242,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _removePin() async {
-    await _api.removeInPersonPin();
-    _pinController.clear();
-    _pinConfirmController.clear();
-    _toast('In-person PIN removed');
+    final current = _currentPinController.text.trim();
+    if (current.isEmpty) {
+      _toast('Enter your current PIN to remove it', error: true);
+      return;
+    }
+    final res = await _api.removeInPersonPin(current);
+    if (res.ok) {
+      _pinController.clear();
+      _pinConfirmController.clear();
+      _currentPinController.clear();
+      _toast('In-person PIN removed');
+    } else {
+      _toast(res.error ?? 'Could not remove the PIN', error: true);
+    }
     await _load();
   }
 
@@ -628,12 +648,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
           '— e.g. handing your partner the phone — instead of emailing for '
           'approval. Using the PIN ALWAYS sends a tamper alert to your '
           "approval partner(s) the moment it's used, so it can never bypass "
-          'blocking quietly.',
+          'blocking quietly. Changing or removing the PIN here also always '
+          'sends a tamper alert, and requires the current PIN — so it '
+          "can't be swapped out quietly either.",
           style: TextStyle(
               fontSize: 12, color: AppColors.gray500, height: 1.5),
         ),
         if (_pinOpen) ...[
           const SizedBox(height: 12),
+          if (_hasPin) ...[
+            TextField(
+              controller: _currentPinController,
+              obscureText: _obscurePin,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(hintText: 'Current PIN'),
+            ),
+            const SizedBox(height: 8),
+          ],
           TextField(
             controller: _pinController,
             obscureText: _obscurePin,

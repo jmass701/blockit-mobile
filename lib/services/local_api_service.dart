@@ -419,27 +419,66 @@ class LocalApiService {
 
   /// Sets (or changes) the in-person PIN. Only the salted hash is persisted
   /// (see PinService/AppConfig.inPersonPinHash) — the PIN itself never
-  /// touches disk. This is config setup, not an unlock, so it applies
-  /// immediately like the rest of Settings.
-  Future<ApiResult> setInPersonPin(String pin) async {
+  /// touches disk.
+  ///
+  /// First-time setup (no PIN configured yet) applies immediately, same as
+  /// the rest of Settings. But CHANGING an already-configured PIN is a
+  /// different story: that PIN is itself the thing that's supposed to keep
+  /// an in-person bypass from happening silently, so swapping it out is just
+  /// as sensitive as using it. To change an existing PIN you must supply
+  /// [currentPin] matching the one on file, and a tamper alert is always
+  /// sent to the partner(s) the moment the change succeeds — otherwise
+  /// someone could just reset the PIN in Settings and bypass locks forever
+  /// with no one ever being told.
+  Future<ApiResult> setInPersonPin(String pin, {String? currentPin}) async {
     final digits = pin.trim();
     if (!_pinFormat.hasMatch(digits)) {
       return ApiResult.error('PIN must be 4-8 digits.');
     }
-    final salt = PinService.generateSalt();
     final cfg = await _storage.loadConfig();
+    final isChange = cfg.hasInPersonPin;
+    if (isChange) {
+      final supplied = (currentPin ?? '').trim();
+      if (supplied.isEmpty) {
+        return ApiResult.error('Enter your current PIN to change it.');
+      }
+      final hash = PinService.hashPin(supplied, cfg.inPersonPinSalt);
+      if (hash != cfg.inPersonPinHash) {
+        return ApiResult.error('Current PIN is incorrect.');
+      }
+    }
+    final salt = PinService.generateSalt();
     cfg.inPersonPinHash = PinService.hashPin(digits, salt);
     cfg.inPersonPinSalt = salt;
     await _storage.saveConfig(cfg);
+    if (isChange) {
+      await NativeBridge.instance.sendTamperAlert(
+        'pin_changed',
+        detail: 'The in-person PIN was changed in Settings.',
+      );
+    }
     return const ApiResult(ok: true, immediate: true);
   }
 
   /// Removes the in-person PIN — after this, unlockWithPin() always fails.
-  Future<ApiResult> removeInPersonPin() async {
+  /// Requires the current PIN (same reasoning as setInPersonPin above), and
+  /// always sends a tamper alert on success.
+  Future<ApiResult> removeInPersonPin(String currentPin) async {
     final cfg = await _storage.loadConfig();
+    if (!cfg.hasInPersonPin) {
+      return const ApiResult(ok: true, immediate: true);
+    }
+    final hash = PinService.hashPin(currentPin.trim(), cfg.inPersonPinSalt);
+    if (hash != cfg.inPersonPinHash) {
+      return ApiResult.error('Current PIN is incorrect.');
+    }
     cfg.inPersonPinHash = '';
     cfg.inPersonPinSalt = '';
     await _storage.saveConfig(cfg);
+    await NativeBridge.instance.sendTamperAlert(
+      'pin_changed',
+      detail: 'The in-person PIN was removed in Settings.',
+    );
     return const ApiResult(ok: true, immediate: true);
   }
 
