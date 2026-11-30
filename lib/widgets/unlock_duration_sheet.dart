@@ -65,13 +65,13 @@ class UnlockDurationSheet extends StatelessWidget {
                 ),
               ),
             ),
-            Text('Request unlock — $itemName',
+            Text('Unlock — $itemName',
                 style: const TextStyle(
                     fontSize: 17, fontWeight: FontWeight.w700)),
             const SizedBox(height: 6),
             const Text(
-              'Choose how long to unlock this for. Your approver still has to '
-              'say yes.',
+              "Choose how long to unlock this for, then solve this device's "
+              'puzzle gauntlet to confirm.',
               style: TextStyle(fontSize: 14, color: AppColors.gray500),
             ),
             const SizedBox(height: 14),
@@ -113,8 +113,8 @@ class UnlockDurationSheet extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               const Text(
-                'Skips the email request and unlocks immediately — but '
-                'always sends your approval partner a tamper alert.',
+                'Skips the puzzles and unlocks immediately — but always '
+                'sends your approval partner a tamper alert.',
                 style: TextStyle(fontSize: 11.5, color: AppColors.gray500),
               ),
             ],

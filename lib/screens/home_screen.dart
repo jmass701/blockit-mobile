@@ -24,6 +24,7 @@ import '../services/native_bridge.dart';
 import '../theme/app_theme.dart';
 import '../widgets/item_card.dart';
 import '../widgets/pin_unlock_sheet.dart';
+import '../widgets/puzzle_game_screen.dart';
 import '../widgets/request_card.dart';
 import '../widgets/section_header.dart';
 import '../widgets/unlock_duration_sheet.dart';
@@ -43,6 +44,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   StatusSnapshot? _snapshot;
   bool _hasPin = false;
+  int _puzzleCount = 3;
+  String _puzzleDifficulty = 'medium';
   Timer? _pollTimer;
   StreamSubscription<String>? _eventSub;
   StreamSubscription<void>? _engineSub;
@@ -82,6 +85,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() {
         _snapshot = snap;
         _hasPin = cfg.hasInPersonPin;
+        _puzzleCount = cfg.puzzleCount;
+        _puzzleDifficulty = cfg.puzzleDifficulty;
       });
     }
   }
@@ -103,11 +108,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await _unlockWithPin(s);
       return;
     }
-    final res = await _api.requestUnlock(s.item, duration);
+    await _unlockWithPuzzle(s, duration);
+  }
+
+  /// Solves the puzzle gauntlet (see PuzzleGameScreen) and, once all rounds
+  /// are completed, unlocks [s.item] for [duration] right away. This is the
+  /// everyday unlock path now — no partner, no email, no waiting; the
+  /// puzzles ARE the gate.
+  Future<void> _unlockWithPuzzle(ItemStatus s, String duration) async {
+    final solved = await PuzzleGameScreen.show(
+      context,
+      itemName: s.item.name,
+      rounds: _puzzleCount,
+      difficulty: _puzzleDifficulty,
+    );
+    if (solved != true) return;
+    final res = await _api.unlockWithPuzzle(s.item, duration);
     if (res.ok) {
-      _confirm('Unlock request #${res.requestId} sent for "${s.item.name}"');
+      _confirm('Unlocked "${s.item.name}"');
     } else {
-      _confirm(res.error ?? 'Request failed', error: true);
+      _confirm(res.error ?? 'Could not unlock', error: true);
     }
     _refresh();
   }

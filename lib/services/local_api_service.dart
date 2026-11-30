@@ -305,6 +305,26 @@ class LocalApiService {
     return const ApiResult(ok: true);
   }
 
+  /// Saves the puzzle-gauntlet settings (how many rounds, how hard) that
+  /// gate everyday unlocking — see PuzzleGameScreen. No approval needed,
+  /// same as the rest of Settings.
+  Future<ApiResult> savePuzzleSettings({
+    required int count,
+    required String difficulty,
+  }) async {
+    if (count < 1 || count > 10) {
+      return ApiResult.error('Number of puzzles must be between 1 and 10.');
+    }
+    const validDifficulties = {'easy', 'medium', 'hard'};
+    if (!validDifficulties.contains(difficulty)) {
+      return ApiResult.error('Unknown difficulty.');
+    }
+    final cfg = await _storage.loadConfig();
+    await _storage.saveConfig(
+        cfg.copyWith(puzzleCount: count, puzzleDifficulty: difficulty));
+    return const ApiResult(ok: true, immediate: true);
+  }
+
   /// Adds a carrier email-to-SMS gateway address (e.g. "5551234567@vtext.com")
   /// that tamper alerts also get sent to. No approval needed — unlike partner
   /// changes, this doesn't affect who can approve unlock/blocklist requests.
@@ -509,6 +529,19 @@ class LocalApiService {
       detail: 'In-person PIN used to unlock "${item.name}" '
           '(${item.kind.wire}) for $durationDesc.',
     );
+    return const ApiResult(ok: true, immediate: true);
+  }
+
+  // ---- Puzzle unlock ------------------------------------------------------
+
+  /// Unlocks [item] immediately once the puzzle gauntlet (see
+  /// PuzzleGameScreen) has been solved in full. This is now the normal,
+  /// everyday way to unlock something — it replaces the old email-to-partner
+  /// approval request. Unlike unlockWithPin, this does NOT send a tamper
+  /// alert: solving the puzzles honestly is the expected, designed-for path,
+  /// not a bypass of anything.
+  Future<ApiResult> unlockWithPuzzle(BlockedItem item, String duration) async {
+    await _engine.applyDirectUnlock(item, duration);
     return const ApiResult(ok: true, immediate: true);
   }
 }

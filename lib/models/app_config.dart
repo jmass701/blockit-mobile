@@ -50,6 +50,16 @@ class AppConfig {
   /// True once a PIN has actually been configured.
   bool get hasInPersonPin => inPersonPinHash.isNotEmpty;
 
+  /// How many puzzle rounds must be solved in a row to unlock a blocked app
+  /// or site. This is now the normal path for everyday unlocking — it
+  /// replaces emailing a partner for approval entirely (see
+  /// LocalApiService.unlockWithPuzzle). 1-10.
+  int puzzleCount;
+
+  /// Puzzle difficulty: 'easy' | 'medium' | 'hard' — controls sequence
+  /// length and flash speed (see PuzzleGameScreen.kPuzzleSpecs).
+  String puzzleDifficulty;
+
   /// Fixed at 10s, mirroring CONFIG_DEFAULTS["check_interval_seconds"] — the
   /// engine re-checks locks and polls IMAP on this cadence. Not user-editable.
   final int checkIntervalSeconds;
@@ -71,6 +81,8 @@ class AppConfig {
     this.adultContentFilterEnabled = false,
     this.inPersonPinHash = '',
     this.inPersonPinSalt = '',
+    this.puzzleCount = 3,
+    this.puzzleDifficulty = 'medium',
     this.checkIntervalSeconds = 10,
     this.unlockDurationDefault = 30,
     this.cooldownBetweenUnlockRequestsMinutes = 10,
@@ -105,6 +117,8 @@ class AppConfig {
           (json['adult_content_filter_enabled'] as bool?) ?? false,
       inPersonPinHash: (json['in_person_pin_hash'] ?? '').toString(),
       inPersonPinSalt: (json['in_person_pin_salt'] ?? '').toString(),
+      puzzleCount: (json['puzzle_count'] as num?)?.toInt() ?? 3,
+      puzzleDifficulty: (json['puzzle_difficulty'] ?? 'medium').toString(),
       // check_interval_seconds and cooldown are FORCED to their defaults on
       // every load in the Windows app (see _FORCED_KEYS) — do the same here so
       // a stale saved value can't override them.
@@ -122,6 +136,8 @@ class AppConfig {
         'adult_content_filter_enabled': adultContentFilterEnabled,
         'in_person_pin_hash': inPersonPinHash,
         'in_person_pin_salt': inPersonPinSalt,
+        'puzzle_count': puzzleCount,
+        'puzzle_difficulty': puzzleDifficulty,
         'unlock_duration_minutes': unlockDurationDefault,
         'check_interval_seconds': checkIntervalSeconds,
         'cooldown_between_unlock_requests_minutes':
@@ -149,6 +165,8 @@ class AppConfig {
     bool? adultContentFilterEnabled,
     String? inPersonPinHash,
     String? inPersonPinSalt,
+    int? puzzleCount,
+    String? puzzleDifficulty,
   }) =>
       AppConfig(
         gmailAddress: gmailAddress ?? this.gmailAddress,
@@ -160,6 +178,8 @@ class AppConfig {
             adultContentFilterEnabled ?? this.adultContentFilterEnabled,
         inPersonPinHash: inPersonPinHash ?? this.inPersonPinHash,
         inPersonPinSalt: inPersonPinSalt ?? this.inPersonPinSalt,
+        puzzleCount: puzzleCount ?? this.puzzleCount,
+        puzzleDifficulty: puzzleDifficulty ?? this.puzzleDifficulty,
         checkIntervalSeconds: checkIntervalSeconds,
         unlockDurationDefault: unlockDurationDefault,
         cooldownBetweenUnlockRequestsMinutes:

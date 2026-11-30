@@ -322,12 +322,13 @@ class BlockEngineService {
     await NativeBridge.instance.notifyStateChanged();
   }
 
-  /// Applies an unlock immediately, with NO email round-trip — used only by
-  /// the in-person PIN flow (LocalApiService.unlockWithPin). That flow fires
-  /// its own tamper alert as the safety net that normally would be "your
-  /// approver had to say yes"; this just writes the same state.json shape
-  /// applyReplies()'s unlock case would, so enforcement (JsonState.kt) picks
-  /// it up identically either way.
+  /// Applies an unlock immediately, with NO email round-trip. Used by both
+  /// the in-person PIN flow (LocalApiService.unlockWithPin, which fires its
+  /// own tamper alert since it's a bypass) and the everyday puzzle-gauntlet
+  /// flow (LocalApiService.unlockWithPuzzle, which doesn't — solving the
+  /// puzzles honestly IS the normal path now, not a bypass of one). Either
+  /// way this just writes the same state.json shape applyReplies()'s unlock
+  /// case would, so enforcement (JsonState.kt) picks it up identically.
   Future<void> applyDirectUnlock(BlockedItem item, String duration) async {
     final state = await _storage.loadState();
     final requests = await _storage.loadPendingRequests();

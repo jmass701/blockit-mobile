@@ -51,6 +51,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hasPin = false;
   bool _pinOpen = false;
   bool _obscurePin = true;
+  int _puzzleCount = 3;
+  String _puzzleDifficulty = 'medium';
+  bool _puzzleOpen = false;
   String? _error;
   bool _loading = true;
 
@@ -84,6 +87,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _contentFilterDisablePending = pending
           .any((r) => r.type == RequestType.contentFilterDisable);
       _hasPin = cfg.hasInPersonPin;
+      _puzzleCount = cfg.puzzleCount;
+      _puzzleDifficulty = cfg.puzzleDifficulty;
       // Auto-expand the Gmail section when it isn't configured yet.
       _gmailOpen =
           cfg.gmailAddress.isEmpty || cfg.gmailAppPassword.isEmpty;
@@ -289,6 +294,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _contentFilterSection(),
           const Divider(height: 40, color: AppColors.gray200),
           _pinSection(),
+          const Divider(height: 40, color: AppColors.gray200),
+          _puzzleSection(),
           const Divider(height: 40, color: AppColors.gray200),
           _debugLogSection(),
         ],
@@ -707,6 +714,129 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ],
+    );
+  }
+
+  Future<void> _savePuzzleSettings({int? count, String? difficulty}) async {
+    final newCount = count ?? _puzzleCount;
+    final newDifficulty = difficulty ?? _puzzleDifficulty;
+    final res = await _api.savePuzzleSettings(
+        count: newCount, difficulty: newDifficulty);
+    if (res.ok) {
+      setState(() {
+        _puzzleCount = newCount;
+        _puzzleDifficulty = newDifficulty;
+      });
+    } else {
+      _toast(res.error ?? 'Could not save puzzle settings', error: true);
+    }
+  }
+
+  Widget _puzzleSection() {
+    const difficulties = ['easy', 'medium', 'hard'];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          onTap: () => setState(() => _puzzleOpen = !_puzzleOpen),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child:
+                      Text('UNLOCK PUZZLES', style: AppTheme.sectionLabel()),
+                ),
+                Icon(_puzzleOpen ? Icons.expand_less : Icons.expand_more,
+                    size: 20, color: AppColors.gray500),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Instead of emailing a partner for approval, unlocking a blocked '
+          'app or site now means solving a short memory game this many '
+          'times in a row, at this difficulty. A wrong answer just restarts '
+          'that round — there\'s no penalty, just friction.',
+          style: TextStyle(
+              fontSize: 12, color: AppColors.gray500, height: 1.5),
+        ),
+        if (_puzzleOpen) ...[
+          const SizedBox(height: 14),
+          Text('Puzzles in a row: $_puzzleCount',
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              _stepperButton(Icons.remove, () {
+                if (_puzzleCount > 1) {
+                  _savePuzzleSettings(count: _puzzleCount - 1);
+                }
+              }),
+              const SizedBox(width: 12),
+              Text('$_puzzleCount',
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(width: 12),
+              _stepperButton(Icons.add, () {
+                if (_puzzleCount < 10) {
+                  _savePuzzleSettings(count: _puzzleCount + 1);
+                }
+              }),
+            ],
+          ),
+          const SizedBox(height: 16),
+          const Text('Difficulty',
+              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Row(
+            children: difficulties.map((d) {
+              final selected = d == _puzzleDifficulty;
+              return Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                    onTap: () => _savePuzzleSettings(difficulty: d),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: selected ? AppColors.teal : AppColors.gray100,
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
+                      ),
+                      child: Text(
+                        d[0].toUpperCase() + d.substring(1),
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: selected ? Colors.white : AppColors.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _stepperButton(IconData icon, VoidCallback onTap) {
+    return Material(
+      color: AppColors.gray100,
+      borderRadius: BorderRadius.circular(AppRadius.sm),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Icon(icon, size: 18, color: AppColors.ink),
+        ),
+      ),
     );
   }
 
